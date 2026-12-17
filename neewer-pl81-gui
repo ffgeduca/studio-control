@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Interfaz gráfica GTK4 para controlar el foco LED Neewer PL81 Pro por USB."""
+
+from __future__ import annotations
+
+import os
+import sys
+import threading
+from pathlib import Path
+
+LIB_DIR = str(Path(__file__).resolve().parent)
+if LIB_DIR not in sys.path:
+    sys.path.insert(0, LIB_DIR)
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import GLib, Gtk
+
+import neewer_pl81 as nw
+
+
+class NeewerWindow(Gtk.ApplicationWindow):
+    """Ventana principal de control del foco Neewer PL81 Pro."""
+
+    def __init__(self, app: Gtk.Application) -> None:
+        super().__init__(application=app, title="Neewer PL81 Pro")
+        self.set_default_size(420, -1)
+        self.set_resizable(False)
+
+        self._updating = False
+        self._debounce_id: int | None = None
+        self._serial_lock = threading.Lock()
+        self._state = nw.load_state()
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        root.set_margin_top(16)
+        root.set_margin_bottom(16)
+        root.set_margin_start(16)
+        root.set_margin_end(16)
+        self.set_child(root)
+
+        power_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        power_label = Gtk.Label(label="Encendido", xalign=0.0)
+        power_label.set_hexpand(True)
+        self.power_switch = Gtk.Switch()
+        self.power_switch.set_active(self._state["power"])
+        self.power_switch.connect("notify::active", self._on_power_toggled)
+        power_row.append(power_label)
+        power_row.append(self.power_switch)
+        root.append(power_row)
+
+        bright_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bright_title = Gtk.Label(label="Brillo", xalign=0.0)
+        bright_title.set_hexpand(True)
+        self.bright_value_label = Gtk.Label(label=f"{self._state['brightness']} %", xalign=1.0)
+        bright_header.append(bright_title)
+        bright_header.append(self.bright_value_label)
+        root.append(bright_header)
+
+        self.bright_scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL,
+            nw.MIN_BRIGHTNESS,
+            nw.MAX_BRIGHTNESS,
+            1,
+        )
+        self.bright_scale.set_draw_value(False)
+        self.bright_scale.set_value(self._state["brightness"])
+        self.bright_scale.connect("value-changed", self._on_slider_changed)
+        root.append(self.bright_scale)
+
+        temp_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        temp_title = Gtk.Label(label="Temperatura", xalign=0.0)
+        temp_title.set_hexpand(True)
+        self.temp_value_label = Gtk.Label(label=f"{self._state['temperature']} K", xalign=1.0)
+        temp_header.append(temp_title)
+        temp_header.append(self.temp_value_label)
+        root.append(temp_header)
+
+        self.temp_scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL,
+            nw.MIN_TEMPERATURE,
+            nw.MAX_TEMPERATURE,
+            100,
+        )
+        self.temp_scale.set_draw_value(False)
+        self.temp_scale.set_value(self._state["temperature"])
+        self.temp_scale.connect("value-changed", self._on_slider_changed)
+        root.append(self.temp_scale)
+
+        presets_title = Gtk.Label(label="Perfiles rápidos", xalign=0.0)
+        root.append(presets_title)
+
+        presets_box = Gtk.FlowBox()
+        presets_box.set_selection_mode(Gtk.SelectionMode.NONE)
+        presets_box.set_max_children_per_line(5)
+        presets_box.set_column_spacing(6)
+        presets_box.set_row_spacing(6)
+        for key, prof in nw.PROFILES.items():
+            btn = Gtk.Button(label=prof["label"])
+            btn.connect("clicked", self._on_preset_clicked, key)
+            presets_box.append(btn)
+        root.append(presets_box)
+
+        port = nw.resolve_port()
+        port_msg = f"Puerto detectado: {port}" if os.path.exists(port) else f"Puerto no detectado ({port})"
+        self.status_label = Gtk.Label(label=port_msg, xalign=0.0, wrap=True)
+        self.status_label.add_css_class("dim-label")
+        root.append(self.status_label)
+
+    def _current_values(self) -> tuple[bool, int, int]:
+        on = self.power_switch.get_active()
+        brightness = int(round(self.bright_scale.get_value()))
+        kelvin = int(round(self.temp_scale.get_value() / 100.0) * 100)
+        return on, brightness, kelvin
+
+    def _refresh_labels(self, brightness: int, kelvin: int) -> None:
+        self.bright_value_label.set_text(f"{brightness} %")
+        self.temp_value_label.set_text(f"{kelvin} K")
+
+    def _on_power_toggled(self, _switch: Gtk.Switch, _pspec: object) -> None:
+        if self._updating:
+            return
+        self._cancel_debounce()
+        self._dispatch_send(*self._current_values())
+
+    def _on_slider_changed(self, _scale: Gtk.Scale) -> None:
+        if self._updating:
+            return
+        _on, brightness, kelvin = self._current_values()
+        self._refresh_labels(brightness, kelvin)
+        self._cancel_debounce()
+        self._debounce_id = GLib.timeout_add(150, self._on_debounce_fire)
+
+    def _on_debounce_fire(self) -> bool:
+        self._debounce_id = None
+        self._dispatch_send(*self._current_values())
+        return False
+
+    def _cancel_debounce(self) -> None:
+        if self._debounce_id is not None:
+            GLib.source_remove(self._debounce_id)
+            self._debounce_id = None
+
+    def _on_preset_clicked(self, _button: Gtk.Button, key: str) -> None:
+        prof = nw.PROFILES[key]
+        self._cancel_debounce()
+        self._updating = True
+        try:
+            self.power_switch.set_active(True)
+            self.bright_scale.set_value(prof["brightness"])
+            self.temp_scale.set_value(prof["temperature"])
+            self._refresh_labels(prof["brightness"], prof["temperature"])
+        finally:
+            self._updating = False
+        self._dispatch_send(True, prof["brightness"], prof["temperature"])
+
+    def _dispatch_send(self, on: bool, brightness: int, kelvin: int) -> None:
+        def worker() -> None:
+            port = nw.resolve_port()
+            with self._serial_lock:
+                try:
+                    nw.send_state(on, brightness, kelvin, port=port)
+                    estado = "Encendido" if on else "Apagado"
+                    msg = f"{estado} · {brightness} % · {kelvin} K ({port})"
+                except PermissionError:
+                    msg = (
+                        f"Sin permisos en {port}. Revisa la regla udev "
+                        "70-neewer-pl81.rules o reinicia sesión."
+                    )
+                except FileNotFoundError:
+                    msg = f"No se encontró el dongle USB en {port}."
+                except OSError as exc:
+                    msg = f"Error USB ({port}): {exc}"
+            GLib.idle_add(self.status_label.set_text, msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+
+class NeewerApp(Gtk.Application):
+    """Aplicación GTK4 para el foco Neewer PL81 Pro."""
+
+    def __init__(self) -> None:
+        super().__init__(application_id="org.local.NeewerPL81")
+
+    def do_activate(self) -> None:
+        win = self.props.active_window
+        if not win:
+            win = NeewerWindow(self)
+        win.present()
+
+
+def main() -> int:
+    """Punto de entrada de la interfaz gráfica."""
+    app = NeewerApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

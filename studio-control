@@ -1,0 +1,1492 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Centro de control unificado GTK4 para Neewer PL81 Pro, OBSBOT Tiny SE y Micrófono."""
+
+from __future__ import annotations
+
+import fcntl
+import glob
+import json
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+
+LIB_DIR = str(Path(__file__).resolve().parent)
+if LIB_DIR not in sys.path:
+    sys.path.insert(0, LIB_DIR)
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import GLib, Gtk
+
+import neewer_pl81 as nw
+
+OBSBOT_CONF = Path.home() / ".config" / "obsbot-control" / "settings.conf"
+OBSBOT_VIDEO_FALLBACK = "/dev/video0"
+PTZ_PRESETS_PATH = Path.home() / ".local" / "state" / "studio-control" / "ptz_presets.json"
+EASYEFFECTS_INPUT_DIR = Path.home() / ".local" / "share" / "easyeffects" / "input"
+
+VIDIOC_G_CTRL = 0xC008561B
+VIDIOC_S_CTRL = 0xC008561C
+
+V4L2_CID_PAN_ABSOLUTE = 0x009A0908
+V4L2_CID_TILT_ABSOLUTE = 0x009A0909
+V4L2_CID_ZOOM_ABSOLUTE = 0x009A090D
+V4L2_CID_PAN_SPEED = 0x009A0920
+V4L2_CID_TILT_SPEED = 0x009A0921
+
+AI_MODES = [
+    ("0", "Ninguno"),
+    ("1", "Grupo"),
+    ("2", "Persona"),
+    ("3", "Mano"),
+    ("4", "Pizarra"),
+    ("5", "Escritorio"),
+]
+
+AI_SUB_MODES = [
+    ("0", "Normal"),
+    ("1", "Torso"),
+    ("2", "Primer plano"),
+    ("3", "Sin cabeza"),
+    ("4", "Cuerpo inferior"),
+]
+
+TRACK_SPEEDS = [
+    ("0", "Muy suave"),
+    ("1", "Suave"),
+    ("2", "Estándar"),
+    ("3", "Rápido"),
+    ("4", "Muy rápido"),
+    ("5", "Auto"),
+]
+
+FOV_OPTIONS = [
+    ("wide", "Amplio"),
+    ("medium", "Medio"),
+    ("narrow", "Estrecho"),
+]
+
+
+def _c_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    return env
+
+
+# ----------------------------------------------------------------------
+# Control directo V4L2 (sub-milisegundo) para OBSBOT
+# ----------------------------------------------------------------------
+def resolve_obsbot_video() -> str:
+    """Detecta automáticamente el nodo de vídeo V4L2 de la cámara OBSBOT."""
+    matches = sorted(glob.glob("/dev/v4l/by-id/*OBSBOT*video-index0"))
+    if matches:
+        return matches[0]
+    return OBSBOT_VIDEO_FALLBACK
+
+
+def v4l2_get_ctrl(ctrl_id: int) -> int | None:
+    """Lee un control V4L2 mediante ioctl VIDIOC_G_CTRL."""
+    dev = resolve_obsbot_video()
+    try:
+        fd = os.open(dev, os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        buf = bytearray(struct.pack("Ii", ctrl_id, 0))
+        fcntl.ioctl(fd, VIDIOC_G_CTRL, buf, True)
+        return struct.unpack("Ii", buf)[1]
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def v4l2_set_ctrl(ctrl_id: int, value: int) -> bool:
+    """Escribe un control V4L2 mediante ioctl VIDIOC_S_CTRL."""
+    dev = resolve_obsbot_video()
+    try:
+        fd = os.open(dev, os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        buf = bytearray(struct.pack("Ii", ctrl_id, int(value)))
+        fcntl.ioctl(fd, VIDIOC_S_CTRL, buf, True)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def v4l2_get_ptz() -> tuple[int, int, int]:
+    """Devuelve (pan_absolute, tilt_absolute, zoom_absolute) actuales."""
+    pan = v4l2_get_ctrl(V4L2_CID_PAN_ABSOLUTE)
+    tilt = v4l2_get_ctrl(V4L2_CID_TILT_ABSOLUTE)
+    zoom = v4l2_get_ctrl(V4L2_CID_ZOOM_ABSOLUTE)
+    return (
+        pan if pan is not None else 0,
+        tilt if tilt is not None else 0,
+        zoom if zoom is not None else 0,
+    )
+
+
+def v4l2_set_ptz_speed(pan_speed: int, tilt_speed: int) -> bool:
+    """Aplica velocidad instantánea de movimiento Pan/Tilt en [-45, 45]."""
+    ps = max(-45, min(45, int(pan_speed)))
+    ts = max(-45, min(45, int(tilt_speed)))
+    ok1 = v4l2_set_ctrl(V4L2_CID_PAN_SPEED, ps)
+    ok2 = v4l2_set_ctrl(V4L2_CID_TILT_SPEED, ts)
+    return ok1 and ok2
+
+
+def v4l2_set_zoom(level_0_12: int) -> bool:
+    """Fija únicamente el zoom óptico/digital (0..12) sin mover el gimbal."""
+    z = max(0, min(12, int(level_0_12)))
+    return v4l2_set_ctrl(V4L2_CID_ZOOM_ABSOLUTE, z)
+
+
+def v4l2_center_gimbal() -> bool:
+    """Detiene velocidad y centra Pan/Tilt a (0, 0) sin tocar el zoom."""
+    v4l2_set_ptz_speed(0, 0)
+    ok1 = v4l2_set_ctrl(V4L2_CID_PAN_ABSOLUTE, 0)
+    ok2 = v4l2_set_ctrl(V4L2_CID_TILT_ABSOLUTE, 0)
+    return ok1 and ok2
+
+
+def load_ptz_presets(path: Path = PTZ_PRESETS_PATH) -> dict[str, dict[str, int]]:
+    """Carga los presets rápidos de encuadre V4L2 (1, 2, 3)."""
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_ptz_presets(presets: dict[str, dict[str, int]], path: Path = PTZ_PRESETS_PATH) -> None:
+    """Guarda los presets rápidos de encuadre V4L2."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(presets, indent=2) + "\n", encoding="utf-8")
+
+
+# ----------------------------------------------------------------------
+# Configuración obsbot-control (solo IA / imagen / FOV)
+# ----------------------------------------------------------------------
+def parse_obsbot_conf(path: Path = OBSBOT_CONF) -> dict[str, str]:
+    """Lee pares clave=valor de settings.conf de obsbot-control."""
+    values: dict[str, str] = {}
+    if not path.exists():
+        return values
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        values[key.strip()] = val.strip()
+    return values
+
+
+def save_obsbot_conf(updates: dict[str, str], path: Path = OBSBOT_CONF) -> None:
+    """Actualiza claves en settings.conf de forma atómica preservando comentarios y el resto."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing_lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    remaining = dict(updates)
+    new_lines: list[str] = []
+
+    for raw_line in existing_lines:
+        stripped = raw_line.strip()
+        if stripped and not stripped.startswith("#") and "=" in raw_line:
+            key = raw_line.split("=", 1)[0].strip()
+            if key in remaining:
+                new_lines.append(f"{key}={remaining.pop(key)}")
+                continue
+        new_lines.append(raw_line)
+
+    for key, val in remaining.items():
+        new_lines.append(f"{key}={val}")
+
+    tmp_path = path.with_suffix(".conf.tmp")
+    tmp_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def _bool_from_obsbot(val: str | None, default: bool = False) -> bool:
+    if val is None:
+        return default
+    return val.strip().lower() in {"enabled", "true", "1", "yes"}
+
+
+def _normalize_fov(val: str | None) -> str:
+    mapping = {"0": "wide", "1": "medium", "2": "narrow"}
+    if not val:
+        return "wide"
+    low = val.strip().lower()
+    return mapping.get(low, low if low in {"wide", "medium", "narrow"} else "wide")
+
+
+# ----------------------------------------------------------------------
+# Audio PipeWire / EasyEffects
+# ----------------------------------------------------------------------
+def list_pipewire_sources() -> list[tuple[str, str]]:
+    """Lista las fuentes de captura PipeWire con su descripción legible."""
+    res = subprocess.run(
+        ["pactl", "list", "sources"],
+        capture_output=True,
+        text=True,
+        env=_c_env(),
+        timeout=5,
+        check=False,
+    )
+    if res.returncode != 0:
+        return []
+
+    sources: list[tuple[str, str]] = []
+    cur_name = ""
+    cur_desc = ""
+
+    def flush() -> None:
+        if cur_name and not cur_name.endswith(".monitor"):
+            sources.append((cur_name, cur_desc or cur_name))
+
+    for line in res.stdout.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Source #"):
+            flush()
+            cur_name = ""
+            cur_desc = ""
+        elif stripped.startswith("Name:"):
+            cur_name = stripped.split(":", 1)[1].strip()
+        elif stripped.startswith("Description:"):
+            cur_desc = stripped.split(":", 1)[1].strip()
+    flush()
+    return sources
+
+
+def detect_primary_mic(sources: list[tuple[str, str]], default_src: str) -> tuple[str, str]:
+    """Detecta automáticamente el micrófono principal de entrada."""
+    for name, desc in sources:
+        if name.startswith("alsa_input.pci-") and name.endswith(".analog-stereo"):
+            return name, desc
+    for name, desc in sources:
+        if name == default_src:
+            return name, desc
+    if sources:
+        return sources[0]
+    return "", "No detectado"
+
+
+def get_default_source() -> str:
+    """Devuelve la fuente de entrada predeterminada actual en PipeWire."""
+    res = subprocess.run(
+        ["pactl", "get-default-source"],
+        capture_output=True,
+        text=True,
+        env=_c_env(),
+        timeout=5,
+        check=False,
+    )
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def get_source_volume(source_name: str) -> int | None:
+    """Obtiene el porcentaje de volumen actual de una fuente."""
+    if not source_name:
+        return None
+    res = subprocess.run(
+        ["pactl", "get-source-volume", source_name],
+        capture_output=True,
+        text=True,
+        env=_c_env(),
+        timeout=5,
+        check=False,
+    )
+    if res.returncode != 0:
+        return None
+    match = re.search(r"(\d+)%", res.stdout)
+    return int(match.group(1)) if match else None
+
+
+def get_source_muted(source_name: str) -> bool | None:
+    """Devuelve True si la fuente está silenciada."""
+    if not source_name:
+        return None
+    res = subprocess.run(
+        ["pactl", "get-source-mute", source_name],
+        capture_output=True,
+        text=True,
+        env=_c_env(),
+        timeout=5,
+        check=False,
+    )
+    if res.returncode != 0:
+        return None
+    return "yes" in res.stdout.strip().lower()
+
+
+def list_easyeffects_presets(preset_dir: Path = EASYEFFECTS_INPUT_DIR) -> list[str]:
+    """Lista los perfiles de entrada de EasyEffects disponibles para el usuario."""
+    if not preset_dir.is_dir():
+        return []
+    return sorted(p.stem for p in preset_dir.glob("*.json") if p.is_file())
+
+
+def is_easyeffects_running() -> bool:
+    """Comprueba si EasyEffects está ejecutándose."""
+    res = subprocess.run(["pgrep", "-x", "easyeffects"], capture_output=True, timeout=3, check=False)
+    return res.returncode == 0
+
+
+def spawn_detached(cmd: list[str]) -> bool:
+    """Lanza una aplicación externa desacoplada de la interfaz."""
+    if not shutil.which(cmd[0]):
+        return False
+    subprocess.Popen(
+        cmd,
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return True
+
+
+# ----------------------------------------------------------------------
+# Helpers de interfaz GTK4
+# ----------------------------------------------------------------------
+def make_section_title(text: str) -> Gtk.Label:
+    """Crea un título de sección en negrita."""
+    lbl = Gtk.Label(xalign=0.0)
+    lbl.set_markup(f"<b>{GLib.markup_escape_text(text)}</b>")
+    return lbl
+
+
+def make_switch_row(label_text: str, active: bool, on_toggle: Callable) -> tuple[Gtk.Box, Gtk.Switch]:
+    """Crea una fila horizontal con etiqueta y Gtk.Switch."""
+    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+    lbl = Gtk.Label(label=label_text, xalign=0.0)
+    lbl.set_hexpand(True)
+    switch = Gtk.Switch()
+    switch.set_active(active)
+    switch.connect("notify::active", on_toggle)
+    row.append(lbl)
+    row.append(switch)
+    return row, switch
+
+
+def make_dropdown_row(
+    label_text: str,
+    options: list[tuple[str, str]],
+    selected_key: str,
+    on_changed: Callable,
+) -> tuple[Gtk.Box, Gtk.DropDown]:
+    """Crea una fila con etiqueta y Gtk.DropDown."""
+    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+    lbl = Gtk.Label(label=label_text, xalign=0.0)
+    lbl.set_hexpand(True)
+    dropdown = Gtk.DropDown.new_from_strings([label for _k, label in options])
+    keys = [k for k, _label in options]
+    idx = keys.index(selected_key) if selected_key in keys else 0
+    dropdown.set_selected(idx)
+    dropdown.connect("notify::selected", on_changed)
+    row.append(lbl)
+    row.append(dropdown)
+    return row, dropdown
+
+
+def make_slider_block(
+    label_text: str,
+    min_val: float,
+    max_val: float,
+    step: float,
+    initial: float,
+    fmt_value: Callable[[float], str],
+    on_changed: Callable,
+) -> tuple[Gtk.Box, Gtk.Scale, Gtk.Label]:
+    """Crea un bloque con cabecera, valor en vivo y Gtk.Scale."""
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    title = Gtk.Label(label=label_text, xalign=0.0)
+    title.set_hexpand(True)
+    val_label = Gtk.Label(label=fmt_value(initial), xalign=1.0)
+    header.append(title)
+    header.append(val_label)
+    box.append(header)
+
+    scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, min_val, max_val, step)
+    scale.set_draw_value(False)
+    scale.set_value(initial)
+    scale.connect("value-changed", on_changed)
+    box.append(scale)
+    return box, scale, val_label
+
+
+class PTZJoystick(Gtk.DrawingArea):
+    """Joystick 2D interactivo en Cairo para mover el gimbal en tiempo real."""
+
+    def __init__(
+        self,
+        on_move: Callable[[float, float], None],
+        on_release: Callable[[], None],
+        size: int = 160,
+    ) -> None:
+        super().__init__()
+        self.set_content_width(size)
+        self.set_content_height(size)
+        self.set_halign(Gtk.Align.CENTER)
+        self.set_valign(Gtk.Align.CENTER)
+        self.set_draw_func(self._on_draw)
+
+        self._on_move = on_move
+        self._on_release = on_release
+        self._kx = 0.0
+        self._ky = 0.0
+        self._start_x = 0.0
+        self._start_y = 0.0
+        self._last_sent = 0.0
+
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self._on_drag_begin)
+        drag.connect("drag-update", self._on_drag_update)
+        drag.connect("drag-end", self._on_drag_end)
+        self.add_controller(drag)
+
+    def _geometry(self) -> tuple[float, float, float]:
+        w = max(1, self.get_width() or self.get_content_width())
+        h = max(1, self.get_height() or self.get_content_height())
+        cx, cy = w / 2.0, h / 2.0
+        max_r = min(w, h) / 2.0 - 20.0
+        return cx, cy, max(10.0, max_r)
+
+    def _point_to_norm(self, x: float, y: float) -> tuple[float, float]:
+        cx, cy, max_r = self._geometry()
+        dx = x - cx
+        dy = y - cy
+        dist = math.hypot(dx, dy)
+        if dist > max_r:
+            dx = dx * max_r / dist
+            dy = dy * max_r / dist
+        return dx / max_r, dy / max_r
+
+    def _on_drag_begin(self, _gesture: Gtk.GestureDrag, start_x: float, start_y: float) -> None:
+        self._start_x = start_x
+        self._start_y = start_y
+        nx, ny = self._point_to_norm(start_x, start_y)
+        self._kx, self._ky = nx, ny
+        self.queue_draw()
+        self._last_sent = time.monotonic()
+        self._on_move(nx, ny)
+
+    def _on_drag_update(self, _gesture: Gtk.GestureDrag, offset_x: float, offset_y: float) -> None:
+        nx, ny = self._point_to_norm(self._start_x + offset_x, self._start_y + offset_y)
+        self._kx, self._ky = nx, ny
+        self.queue_draw()
+        now = time.monotonic()
+        if now - self._last_sent >= 0.04:
+            self._last_sent = now
+            self._on_move(nx, ny)
+
+    def _on_drag_end(self, _gesture: Gtk.GestureDrag, _offset_x: float, _offset_y: float) -> None:
+        self._kx, self._ky = 0.0, 0.0
+        self.queue_draw()
+        self._on_release()
+
+    def _on_draw(self, _area: Gtk.DrawingArea, cr: object, width: int, height: int) -> None:
+        cx, cy = width / 2.0, height / 2.0
+        pad_r = max(20.0, min(width, height) / 2.0 - 6.0)
+        max_r = max(10.0, min(width, height) / 2.0 - 20.0)
+
+        cr.arc(cx, cy, pad_r, 0, 2 * math.pi)
+        cr.set_source_rgba(0.5, 0.5, 0.55, 0.14)
+        cr.fill_preserve()
+        cr.set_source_rgba(0.5, 0.5, 0.55, 0.45)
+        cr.set_line_width(1.5)
+        cr.stroke()
+
+        cr.set_source_rgba(0.5, 0.5, 0.55, 0.30)
+        cr.set_line_width(1.0)
+        cr.move_to(cx - pad_r + 12, cy)
+        cr.line_to(cx + pad_r - 12, cy)
+        cr.move_to(cx, cy - pad_r + 12)
+        cr.line_to(cx, cy + pad_r - 12)
+        cr.stroke()
+
+        cr.set_source_rgba(0.45, 0.50, 0.58, 0.65)
+        cr.select_font_face("Sans", 0, 0)
+        cr.set_font_size(10.0)
+        for txt, tx, ty in (
+            ("▲", cx - 5, cy - pad_r + 14),
+            ("▼", cx - 5, cy + pad_r - 6),
+            ("◀", cx - pad_r + 5, cy + 4),
+            ("▶", cx + pad_r - 14, cy + 4),
+        ):
+            cr.move_to(tx, ty)
+            cr.show_text(txt)
+
+        kx = cx + self._kx * max_r
+        ky = cy + self._ky * max_r
+        cr.arc(kx, ky, 15.0, 0, 2 * math.pi)
+        cr.set_source_rgba(0.18, 0.58, 0.90, 0.92)
+        cr.fill_preserve()
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.85)
+        cr.set_line_width(1.8)
+        cr.stroke()
+
+
+class StudioControlWindow(Gtk.ApplicationWindow):
+    """Ventana principal de Studio Control."""
+
+    def __init__(self, app: Gtk.Application) -> None:
+        super().__init__(application=app, title="Studio Control")
+        self.set_default_size(540, 640)
+
+        self._neewer_lock = threading.Lock()
+        self._v4l2_lock = threading.Lock()
+        self._obsbot_state_lock = threading.Lock()
+        self._obsbot_cli_lock = threading.Lock()
+        self._audio_lock = threading.Lock()
+
+        self._neewer_debounce_id: int | None = None
+        self._obsbot_debounce_id: int | None = None
+        self._mic_debounce_id: int | None = None
+
+        self._obsbot_pending: dict[str, str] | None = None
+        self._obsbot_worker_active = False
+
+        self._updating_neewer = False
+        self._updating_obsbot = False
+        self._updating_mic = False
+
+        self._neewer_state = nw.load_state()
+        self._obsbot_conf = parse_obsbot_conf()
+        self._ptz_presets = load_ptz_presets()
+        self._mic_sources: list[tuple[str, str]] = []
+        self._primary_mic = ""
+        self._ee_presets: list[str] = []
+
+        live_zoom = v4l2_get_ctrl(V4L2_CID_ZOOM_ABSOLUTE)
+        self._last_zoom_step = max(0, min(12, live_zoom if live_zoom is not None else 0))
+
+        stack = Gtk.Stack()
+        stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        stack.set_transition_duration(180)
+        stack.set_vexpand(True)
+
+        switcher = Gtk.StackSwitcher()
+        switcher.set_stack(stack)
+
+        header = Gtk.HeaderBar()
+        header.set_title_widget(switcher)
+        self.set_titlebar(header)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_margin_top(12)
+        root.set_margin_bottom(12)
+        root.set_margin_start(16)
+        root.set_margin_end(16)
+        self.set_child(root)
+
+        stack.add_titled(self._build_neewer_tab(), "neewer", "Luz Neewer")
+        stack.add_titled(self._build_obsbot_tab(), "obsbot", "Cámara OBSBOT")
+        stack.add_titled(self._build_mic_tab(), "mic", "Micrófono")
+        root.append(stack)
+
+        root.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        root.append(self._build_bottom_bar())
+
+        self.status_label = Gtk.Label(label="Listo.", xalign=0.0, wrap=True)
+        self.status_label.add_css_class("dim-label")
+        root.append(self.status_label)
+
+        self.connect("close-request", self._on_close_request)
+        self._refresh_mic_state_async()
+
+    def _set_status(self, msg: str) -> None:
+        GLib.idle_add(self.status_label.set_text, msg)
+
+    def _on_close_request(self, _win: Gtk.Window) -> bool:
+        v4l2_set_ptz_speed(0, 0)
+        return False
+
+    # ------------------------------------------------------------------
+    # Pestaña 1: Luz Neewer PL81 Pro
+    # ------------------------------------------------------------------
+    def _build_neewer_tab(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_margin_top(8)
+
+        box.append(make_section_title("Foco LED Neewer PL81 Pro (USB)"))
+
+        row_pwr, self.nw_power_switch = make_switch_row(
+            "Encendido",
+            self._neewer_state["power"],
+            self._on_neewer_power_toggled,
+        )
+        box.append(row_pwr)
+
+        blk_bright, self.nw_bright_scale, self.nw_bright_label = make_slider_block(
+            "Brillo",
+            nw.MIN_BRIGHTNESS,
+            nw.MAX_BRIGHTNESS,
+            1,
+            self._neewer_state["brightness"],
+            lambda v: f"{int(round(v))} %",
+            self._on_neewer_slider_changed,
+        )
+        box.append(blk_bright)
+
+        blk_temp, self.nw_temp_scale, self.nw_temp_label = make_slider_block(
+            "Temperatura",
+            nw.MIN_TEMPERATURE,
+            nw.MAX_TEMPERATURE,
+            100,
+            self._neewer_state["temperature"],
+            lambda v: f"{int(round(v / 100.0) * 100)} K",
+            self._on_neewer_slider_changed,
+        )
+        box.append(blk_temp)
+
+        box.append(Gtk.Label(label="Perfiles rápidos", xalign=0.0))
+        presets = Gtk.FlowBox()
+        presets.set_selection_mode(Gtk.SelectionMode.NONE)
+        presets.set_max_children_per_line(5)
+        presets.set_column_spacing(6)
+        presets.set_row_spacing(6)
+        for key, prof in nw.PROFILES.items():
+            btn = Gtk.Button(label=prof["label"])
+            btn.connect("clicked", self._on_neewer_preset_clicked, key)
+            presets.append(btn)
+        box.append(presets)
+
+        port = nw.resolve_port()
+        port_info = (
+            f"Puerto USB detectado: {port}"
+            if os.path.exists(port)
+            else f"Dongle USB no detectado ({port})"
+        )
+        lbl = Gtk.Label(label=port_info, xalign=0.0, wrap=True)
+        lbl.add_css_class("dim-label")
+        box.append(lbl)
+        return box
+
+    def _neewer_values(self) -> tuple[bool, int, int]:
+        on = self.nw_power_switch.get_active()
+        brightness = int(round(self.nw_bright_scale.get_value()))
+        kelvin = int(round(self.nw_temp_scale.get_value() / 100.0) * 100)
+        return on, brightness, kelvin
+
+    def _on_neewer_power_toggled(self, _sw: Gtk.Switch, _pspec: object) -> None:
+        if self._updating_neewer:
+            return
+        if self._neewer_debounce_id is not None:
+            GLib.source_remove(self._neewer_debounce_id)
+            self._neewer_debounce_id = None
+        self._dispatch_neewer(*self._neewer_values())
+
+    def _on_neewer_slider_changed(self, _scale: Gtk.Scale) -> None:
+        if self._updating_neewer:
+            return
+        _on, brightness, kelvin = self._neewer_values()
+        self.nw_bright_label.set_text(f"{brightness} %")
+        self.nw_temp_label.set_text(f"{kelvin} K")
+        if self._neewer_debounce_id is not None:
+            GLib.source_remove(self._neewer_debounce_id)
+        self._neewer_debounce_id = GLib.timeout_add(150, self._fire_neewer_debounce)
+
+    def _fire_neewer_debounce(self) -> bool:
+        self._neewer_debounce_id = None
+        self._dispatch_neewer(*self._neewer_values())
+        return False
+
+    def _on_neewer_preset_clicked(self, _btn: Gtk.Button, key: str) -> None:
+        prof = nw.PROFILES[key]
+        if self._neewer_debounce_id is not None:
+            GLib.source_remove(self._neewer_debounce_id)
+            self._neewer_debounce_id = None
+        self._updating_neewer = True
+        try:
+            self.nw_power_switch.set_active(True)
+            self.nw_bright_scale.set_value(prof["brightness"])
+            self.nw_temp_scale.set_value(prof["temperature"])
+            self.nw_bright_label.set_text(f"{prof['brightness']} %")
+            self.nw_temp_label.set_text(f"{prof['temperature']} K")
+        finally:
+            self._updating_neewer = False
+        self._dispatch_neewer(True, prof["brightness"], prof["temperature"])
+
+    def _dispatch_neewer(self, on: bool, brightness: int, kelvin: int) -> None:
+        def worker() -> None:
+            port = nw.resolve_port()
+            with self._neewer_lock:
+                try:
+                    nw.send_state(on, brightness, kelvin, port=port)
+                    estado = "Encendido" if on else "Apagado"
+                    self._set_status(f"Neewer: {estado} · {brightness} % · {kelvin} K")
+                except PermissionError:
+                    self._set_status(
+                        f"Sin permisos en {port}. Revisa la regla udev 70-neewer-pl81.rules."
+                    )
+                except FileNotFoundError:
+                    self._set_status(f"No se encontró el dongle USB Neewer en {port}.")
+                except OSError as exc:
+                    self._set_status(f"Error USB Neewer: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # Pestaña 2: Cámara OBSBOT Tiny SE (V4L2 instantáneo + obsbot-cli IA)
+    # ------------------------------------------------------------------
+    def _build_obsbot_tab(self) -> Gtk.Widget:
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(8)
+        box.set_margin_bottom(14)
+        box.set_margin_end(6)
+        scroll.set_child(box)
+
+        conf = self._obsbot_conf
+
+        box.append(make_section_title("Gimbal y Zoom (instantáneo, sin lag)"))
+
+        split = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+
+        left_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.joystick = PTZJoystick(
+            on_move=self._on_joystick_move,
+            on_release=self._on_joystick_release,
+            size=160,
+        )
+        self.invert_x_check = Gtk.CheckButton(label="Invertir horizontal")
+        self.invert_x_check.set_halign(Gtk.Align.CENTER)
+        left_col.append(self.joystick)
+        left_col.append(self.invert_x_check)
+        split.append(left_col)
+
+        right_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        right_col.set_hexpand(True)
+
+        b_zoom, self.obs_zoom_scale, self.obs_zoom_label = make_slider_block(
+            "Zoom",
+            0,
+            12,
+            1,
+            self._last_zoom_step,
+            lambda v: f"{1.0 + int(round(v)) / 12.0:.2f}x",
+            self._on_zoom_changed,
+        )
+        right_col.append(b_zoom)
+
+        quick_row = Gtk.FlowBox()
+        quick_row.set_selection_mode(Gtk.SelectionMode.NONE)
+        quick_row.set_max_children_per_line(3)
+        quick_row.set_column_spacing(6)
+        quick_row.set_row_spacing(6)
+
+        btn_zoom1 = Gtk.Button(label="Zoom 1.0x")
+        btn_zoom1.connect("clicked", self._on_zoom_reset_clicked)
+        btn_center = Gtk.Button(label="Centrar cámara")
+        btn_center.connect("clicked", self._on_center_gimbal_clicked)
+        btn_reset_all = Gtk.Button(label="Reset (1x + Centro)")
+        btn_reset_all.connect("clicked", self._on_reset_all_ptz_clicked)
+        quick_row.append(btn_zoom1)
+        quick_row.append(btn_center)
+        quick_row.append(btn_reset_all)
+        right_col.append(quick_row)
+
+        right_col.append(Gtk.Label(label="Presets rápidos de encuadre", xalign=0.0))
+
+        load_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        load_row.set_homogeneous(True)
+        save_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        save_row.set_homogeneous(True)
+        for pid in ("1", "2", "3"):
+            b_load = Gtk.Button(label=f"Ir a P{pid}")
+            b_load.connect("clicked", self._on_ptz_preset_load, pid)
+            b_save = Gtk.Button(label=f"Guardar P{pid}")
+            b_save.connect("clicked", self._on_ptz_preset_save, pid)
+            load_row.append(b_load)
+            save_row.append(b_save)
+        right_col.append(load_row)
+        right_col.append(save_row)
+
+        split.append(right_col)
+        box.append(split)
+
+        box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        box.append(make_section_title("Seguimiento IA e Imagen (OBSBOT)"))
+
+        r_track, self.obs_tracking_switch = make_switch_row(
+            "Seguimiento IA",
+            _bool_from_obsbot(conf.get("face_tracking"), False),
+            self._on_obsbot_tracking_toggled,
+        )
+        box.append(r_track)
+
+        r_mode, self.obs_ai_mode_dd = make_dropdown_row(
+            "Modo IA",
+            AI_MODES,
+            conf.get("ai_mode", "0"),
+            self._on_obsbot_ai_mode_changed,
+        )
+        box.append(r_mode)
+
+        r_sub, self.obs_sub_mode_dd = make_dropdown_row(
+            "Encuadre persona",
+            AI_SUB_MODES,
+            conf.get("ai_sub_mode", "0"),
+            self._on_obsbot_control_changed,
+        )
+        box.append(r_sub)
+
+        r_spd, self.obs_speed_dd = make_dropdown_row(
+            "Velocidad seguimiento",
+            TRACK_SPEEDS,
+            conf.get("track_speed", "0"),
+            self._on_obsbot_control_changed,
+        )
+        box.append(r_spd)
+
+        r_azoom, self.obs_autozoom_switch = make_switch_row(
+            "Auto-Zoom IA",
+            _bool_from_obsbot(conf.get("auto_zoom"), False),
+            self._on_obsbot_control_changed,
+        )
+        box.append(r_azoom)
+
+        r_fov, self.obs_fov_dd = make_dropdown_row(
+            "Campo de visión (FOV)",
+            FOV_OPTIONS,
+            _normalize_fov(conf.get("fov")),
+            self._on_obsbot_control_changed,
+        )
+        box.append(r_fov)
+
+        r_hdr, self.obs_hdr_switch = make_switch_row(
+            "HDR",
+            _bool_from_obsbot(conf.get("hdr"), True),
+            self._on_obsbot_control_changed,
+        )
+        box.append(r_hdr)
+
+        r_ff, self.obs_face_focus_switch = make_switch_row(
+            "Enfoque facial",
+            _bool_from_obsbot(conf.get("face_focus"), True),
+            self._on_obsbot_control_changed,
+        )
+        box.append(r_ff)
+
+        r_fae, self.obs_face_ae_switch = make_switch_row(
+            "Exposición facial",
+            _bool_from_obsbot(conf.get("face_ae"), True),
+            self._on_obsbot_control_changed,
+        )
+        box.append(r_fae)
+
+        box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        actions.set_homogeneous(True)
+        btn_gui = Gtk.Button(label="Vista previa (OBSBOT GUI)")
+        btn_gui.connect("clicked", lambda _b: self._launch_app(["obsbot-gui"], "OBSBOT GUI"))
+        btn_cam = Gtk.Button(label="Cameractrls (Color / Exposición)")
+        btn_cam.connect("clicked", lambda _b: self._launch_app(["cameractrlsgtk4"], "Cameractrls"))
+        actions.append(btn_gui)
+        actions.append(btn_cam)
+        box.append(actions)
+
+        return scroll
+
+    def _on_joystick_move(self, nx: float, ny: float) -> None:
+        sign_x = -1 if self.invert_x_check.get_active() else 1
+        pan_speed = int(round(nx * 45 * sign_x))
+        tilt_speed = int(round(-ny * 45))
+
+        def worker() -> None:
+            with self._v4l2_lock:
+                v4l2_set_ptz_speed(pan_speed, tilt_speed)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._set_status(f"Joystick gimbal: Pan {pan_speed:+d} · Tilt {tilt_speed:+d}")
+
+    def _on_joystick_release(self) -> None:
+        def worker() -> None:
+            with self._v4l2_lock:
+                v4l2_set_ptz_speed(0, 0)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._set_status("Gimbal detenido en posición.")
+
+    def _on_zoom_changed(self, _scale: Gtk.Scale) -> None:
+        if self._updating_obsbot:
+            return
+        step = max(0, min(12, int(round(self.obs_zoom_scale.get_value()))))
+        if step == self._last_zoom_step:
+            return
+        self._last_zoom_step = step
+        zoom_x = 1.0 + step / 12.0
+        self.obs_zoom_label.set_text(f"{zoom_x:.2f}x")
+        with self._v4l2_lock:
+            v4l2_set_zoom(step)
+        self._set_status(f"Zoom instantáneo: {zoom_x:.2f}x")
+
+    def _on_zoom_reset_clicked(self, _btn: Gtk.Button) -> None:
+        self._updating_obsbot = True
+        try:
+            self._last_zoom_step = 0
+            self.obs_zoom_scale.set_value(0)
+            self.obs_zoom_label.set_text("1.00x")
+        finally:
+            self._updating_obsbot = False
+        with self._v4l2_lock:
+            v4l2_set_zoom(0)
+        self._set_status("Zoom restaurado a 1.00x.")
+
+    def _on_center_gimbal_clicked(self, _btn: Gtk.Button) -> None:
+        with self._v4l2_lock:
+            v4l2_center_gimbal()
+        self._set_status("Cámara centrada (Pan 0, Tilt 0).")
+
+    def _on_reset_all_ptz_clicked(self, _btn: Gtk.Button) -> None:
+        self._updating_obsbot = True
+        try:
+            self._last_zoom_step = 0
+            self.obs_zoom_scale.set_value(0)
+            self.obs_zoom_label.set_text("1.00x")
+        finally:
+            self._updating_obsbot = False
+        with self._v4l2_lock:
+            v4l2_center_gimbal()
+            v4l2_set_zoom(0)
+        self._set_status("Cámara reiniciada: Zoom 1.00x y centrada.")
+
+    def _on_ptz_preset_save(self, _btn: Gtk.Button, pid: str) -> None:
+        with self._v4l2_lock:
+            pan, tilt, zoom = v4l2_get_ptz()
+        self._ptz_presets[pid] = {"pan": pan, "tilt": tilt, "zoom": zoom}
+        save_ptz_presets(self._ptz_presets)
+        self._set_status(f"Preset P{pid} guardado (Zoom {1.0 + zoom / 12.0:.2f}x).")
+
+    def _on_ptz_preset_load(self, _btn: Gtk.Button, pid: str) -> None:
+        preset = self._ptz_presets.get(pid)
+        if not preset:
+            self._set_status(f"Preset P{pid} sin guardar todavía (pulsa Guardar P{pid}).")
+            return
+        pan = int(preset.get("pan", 0))
+        tilt = int(preset.get("tilt", 0))
+        zoom = max(0, min(12, int(preset.get("zoom", 0))))
+
+        self._updating_obsbot = True
+        try:
+            self._last_zoom_step = zoom
+            self.obs_zoom_scale.set_value(zoom)
+            self.obs_zoom_label.set_text(f"{1.0 + zoom / 12.0:.2f}x")
+        finally:
+            self._updating_obsbot = False
+
+        with self._v4l2_lock:
+            v4l2_set_ptz_speed(0, 0)
+            v4l2_set_ctrl(V4L2_CID_PAN_ABSOLUTE, pan)
+            v4l2_set_ctrl(V4L2_CID_TILT_ABSOLUTE, tilt)
+            v4l2_set_zoom(zoom)
+        self._set_status(f"Preset P{pid} aplicado (Zoom {1.0 + zoom / 12.0:.2f}x).")
+
+    def _on_obsbot_tracking_toggled(self, _sw: Gtk.Switch, _pspec: object) -> None:
+        if self._updating_obsbot:
+            return
+        self._updating_obsbot = True
+        try:
+            active = self.obs_tracking_switch.get_active()
+            if active and self.obs_ai_mode_dd.get_selected() == 0:
+                self.obs_ai_mode_dd.set_selected(2)
+            elif not active:
+                self.obs_ai_mode_dd.set_selected(0)
+        finally:
+            self._updating_obsbot = False
+        self._schedule_obsbot_apply()
+
+    def _on_obsbot_ai_mode_changed(self, _dd: Gtk.DropDown, _pspec: object) -> None:
+        if self._updating_obsbot:
+            return
+        self._updating_obsbot = True
+        try:
+            self.obs_tracking_switch.set_active(self.obs_ai_mode_dd.get_selected() > 0)
+        finally:
+            self._updating_obsbot = False
+        self._schedule_obsbot_apply()
+
+    def _on_obsbot_control_changed(self, *_args: object) -> None:
+        if self._updating_obsbot:
+            return
+        self._schedule_obsbot_apply()
+
+    def _collect_obsbot_updates(self) -> dict[str, str]:
+        return {
+            "face_tracking": "enabled" if self.obs_tracking_switch.get_active() else "disabled",
+            "ai_mode": AI_MODES[self.obs_ai_mode_dd.get_selected()][0],
+            "ai_sub_mode": AI_SUB_MODES[self.obs_sub_mode_dd.get_selected()][0],
+            "track_speed": TRACK_SPEEDS[self.obs_speed_dd.get_selected()][0],
+            "auto_zoom": "enabled" if self.obs_autozoom_switch.get_active() else "disabled",
+            "fov": FOV_OPTIONS[self.obs_fov_dd.get_selected()][0],
+            "hdr": "enabled" if self.obs_hdr_switch.get_active() else "disabled",
+            "face_focus": "enabled" if self.obs_face_focus_switch.get_active() else "disabled",
+            "face_ae": "enabled" if self.obs_face_ae_switch.get_active() else "disabled",
+        }
+
+    def _schedule_obsbot_apply(self) -> None:
+        if self._obsbot_debounce_id is not None:
+            GLib.source_remove(self._obsbot_debounce_id)
+        self._obsbot_debounce_id = GLib.timeout_add(200, self._fire_obsbot_debounce)
+
+    def _fire_obsbot_debounce(self) -> bool:
+        self._obsbot_debounce_id = None
+        self._dispatch_obsbot(self._collect_obsbot_updates())
+        return False
+
+    def _dispatch_obsbot(self, updates: dict[str, str]) -> None:
+        with self._obsbot_state_lock:
+            self._obsbot_pending = updates
+            if self._obsbot_worker_active:
+                return
+            self._obsbot_worker_active = True
+
+        def worker() -> None:
+            while True:
+                with self._obsbot_state_lock:
+                    pending = self._obsbot_pending
+                    self._obsbot_pending = None
+                    if pending is None:
+                        self._obsbot_worker_active = False
+                        return
+
+                with self._obsbot_cli_lock:
+                    try:
+                        with self._v4l2_lock:
+                            pan_abs, tilt_abs, zoom_abs = v4l2_get_ptz()
+                        pending["pan"] = f"{pan_abs / 468000.0:.6f}"
+                        pending["tilt"] = f"{tilt_abs / 324000.0:.6f}"
+                        pending["zoom"] = f"{1.0 + zoom_abs / 12.0:.3f}"
+
+                        save_obsbot_conf(pending)
+                        if not shutil.which("obsbot-cli"):
+                            self._set_status("obsbot-cli no encontrado en el sistema.")
+                            continue
+                        res = subprocess.run(
+                            ["obsbot-cli"],
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                            check=False,
+                        )
+                        if res.returncode == 0:
+                            self._set_status("OBSBOT Tiny SE: ajustes de IA/imagen aplicados.")
+                        else:
+                            err = (res.stderr or res.stdout).strip().splitlines()
+                            detail = err[-1] if err else f"código {res.returncode}"
+                            self._set_status(f"OBSBOT error: {detail}")
+                    except subprocess.TimeoutExpired:
+                        self._set_status("OBSBOT: tiempo de espera agotado al aplicar IA/imagen.")
+                    except OSError as exc:
+                        self._set_status(f"OBSBOT error: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # Pestaña 3: Micrófono y EasyEffects
+    # ------------------------------------------------------------------
+    def _build_mic_tab(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(8)
+
+        box.append(make_section_title("Entrada de audio (PipeWire)"))
+
+        default_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lbl_def = Gtk.Label(label="Predeterminado", xalign=0.0)
+        lbl_def.set_hexpand(True)
+        self.mic_default_dd = Gtk.DropDown.new_from_strings(["Cargando..."])
+        self.mic_default_dd.connect("notify::selected", self._on_default_mic_changed)
+        btn_refresh = Gtk.Button(label="Actualizar")
+        btn_refresh.connect("clicked", lambda _b: self._refresh_mic_state_async())
+        default_row.append(lbl_def)
+        default_row.append(self.mic_default_dd)
+        default_row.append(btn_refresh)
+        box.append(default_row)
+
+        box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        self.mic_primary_title = make_section_title("Micrófono principal")
+        box.append(self.mic_primary_title)
+
+        r_mute, self.mic_active_switch = make_switch_row(
+            "Micrófono activo",
+            True,
+            self._on_mic_active_toggled,
+        )
+        box.append(r_mute)
+
+        b_vol, self.mic_vol_scale, self.mic_vol_label = make_slider_block(
+            "Ganancia / Volumen",
+            0,
+            70,
+            1,
+            35,
+            lambda v: f"{int(round(v))} %",
+            self._on_mic_vol_changed,
+        )
+        box.append(b_vol)
+
+        quick_vol = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for pct, text in ((25, "25 %"), (35, "35 % (rec.)"), (45, "45 %")):
+            btn = Gtk.Button(label=text)
+            btn.connect("clicked", self._on_mic_quick_vol, pct)
+            quick_vol.append(btn)
+        box.append(quick_vol)
+
+        box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        box.append(make_section_title("EasyEffects (Procesado de voz)"))
+
+        ee_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        ee_lbl = Gtk.Label(label="Estado del servicio:", xalign=0.0)
+        ee_lbl.set_hexpand(True)
+        self.ee_status_label = Gtk.Label(label="Comprobando...", xalign=1.0)
+        ee_row.append(ee_lbl)
+        ee_row.append(self.ee_status_label)
+        box.append(ee_row)
+
+        preset_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        preset_lbl = Gtk.Label(label="Perfil:", xalign=0.0)
+        preset_lbl.set_hexpand(True)
+        self.ee_preset_dd = Gtk.DropDown.new_from_strings(["Cargando..."])
+        preset_row.append(preset_lbl)
+        preset_row.append(self.ee_preset_dd)
+        box.append(preset_row)
+
+        ee_btns = Gtk.FlowBox()
+        ee_btns.set_selection_mode(Gtk.SelectionMode.NONE)
+        ee_btns.set_max_children_per_line(3)
+        ee_btns.set_column_spacing(8)
+        ee_btns.set_row_spacing(6)
+
+        btn_ee_bg = Gtk.Button(label="Iniciar en 2.º plano")
+        btn_ee_bg.connect("clicked", self._on_ee_start_bg)
+        btn_ee_preset = Gtk.Button(label="Cargar perfil")
+        btn_ee_preset.connect("clicked", self._on_ee_load_preset)
+        btn_ee_open = Gtk.Button(label="Abrir EasyEffects")
+        btn_ee_open.connect("clicked", lambda _b: self._launch_app(["easyeffects"], "EasyEffects"))
+
+        ee_btns.append(btn_ee_bg)
+        ee_btns.append(btn_ee_preset)
+        ee_btns.append(btn_ee_open)
+        box.append(ee_btns)
+
+        return box
+
+    def _refresh_mic_state_async(self) -> None:
+        def worker() -> None:
+            sources = list_pipewire_sources()
+            default_src = get_default_source()
+            primary_name, primary_desc = detect_primary_mic(sources, default_src)
+            vol = get_source_volume(primary_name)
+            muted = get_source_muted(primary_name)
+            ee_running = is_easyeffects_running()
+            ee_presets = list_easyeffects_presets()
+
+            def apply_ui() -> None:
+                self._updating_mic = True
+                try:
+                    self._mic_sources = sources
+                    self._primary_mic = primary_name
+                    self._ee_presets = ee_presets
+
+                    self.mic_primary_title.set_markup(
+                        f"<b>{GLib.markup_escape_text(f'Micrófono ({primary_desc})')}</b>"
+                    )
+
+                    labels = [lbl for _name, lbl in sources] or ["Sin entradas detectadas"]
+                    self.mic_default_dd.set_model(Gtk.StringList.new(labels))
+                    names = [name for name, _lbl in sources]
+                    if default_src in names:
+                        self.mic_default_dd.set_selected(names.index(default_src))
+
+                    if vol is not None:
+                        clamped = max(0, min(70, vol))
+                        self.mic_vol_scale.set_value(clamped)
+                        self.mic_vol_label.set_text(f"{vol} %")
+                    if muted is not None:
+                        self.mic_active_switch.set_active(not muted)
+
+                    self.ee_status_label.set_text("En ejecución" if ee_running else "Detenido")
+
+                    preset_labels = ee_presets or ["Sin perfiles guardados"]
+                    self.ee_preset_dd.set_model(Gtk.StringList.new(preset_labels))
+                    if ee_presets:
+                        self.ee_preset_dd.set_selected(0)
+                finally:
+                    self._updating_mic = False
+
+            GLib.idle_add(apply_ui)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_default_mic_changed(self, _dd: Gtk.DropDown, _pspec: object) -> None:
+        if self._updating_mic or not self._mic_sources:
+            return
+        idx = self.mic_default_dd.get_selected()
+        if idx >= len(self._mic_sources):
+            return
+        src_name, src_label = self._mic_sources[idx]
+
+        def worker() -> None:
+            with self._audio_lock:
+                res = subprocess.run(
+                    ["pactl", "set-default-source", src_name],
+                    capture_output=True,
+                    text=True,
+                    env=_c_env(),
+                    timeout=5,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    self._set_status(f"Micrófono predeterminado: {src_label}")
+                else:
+                    self._set_status("Error al cambiar el micrófono predeterminado.")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_mic_active_toggled(self, _sw: Gtk.Switch, _pspec: object) -> None:
+        if self._updating_mic or not self._primary_mic:
+            return
+        active = self.mic_active_switch.get_active()
+        mute_arg = "0" if active else "1"
+        target = self._primary_mic
+
+        def worker() -> None:
+            with self._audio_lock:
+                subprocess.run(
+                    ["pactl", "set-source-mute", target, mute_arg],
+                    capture_output=True,
+                    env=_c_env(),
+                    timeout=5,
+                    check=False,
+                )
+                self._set_status("Micrófono: activo" if active else "Micrófono: silenciado")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_mic_vol_changed(self, _scale: Gtk.Scale) -> None:
+        if self._updating_mic:
+            return
+        pct = int(round(self.mic_vol_scale.get_value()))
+        self.mic_vol_label.set_text(f"{pct} %")
+        if self._mic_debounce_id is not None:
+            GLib.source_remove(self._mic_debounce_id)
+        self._mic_debounce_id = GLib.timeout_add(120, lambda: self._fire_mic_vol(pct))
+
+    def _fire_mic_vol(self, pct: int) -> bool:
+        self._mic_debounce_id = None
+        self._apply_mic_volume(pct)
+        return False
+
+    def _on_mic_quick_vol(self, _btn: Gtk.Button, pct: int) -> None:
+        if self._mic_debounce_id is not None:
+            GLib.source_remove(self._mic_debounce_id)
+            self._mic_debounce_id = None
+        self._updating_mic = True
+        try:
+            self.mic_vol_scale.set_value(pct)
+            self.mic_vol_label.set_text(f"{pct} %")
+        finally:
+            self._updating_mic = False
+        self._apply_mic_volume(pct)
+
+    def _apply_mic_volume(self, pct: int) -> None:
+        if not self._primary_mic:
+            return
+        target = self._primary_mic
+
+        def worker() -> None:
+            with self._audio_lock:
+                subprocess.run(
+                    ["pactl", "set-source-volume", target, f"{pct}%"],
+                    capture_output=True,
+                    env=_c_env(),
+                    timeout=5,
+                    check=False,
+                )
+                self._set_status(f"Ganancia del micrófono al {pct} %")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_ee_start_bg(self, _btn: Gtk.Button) -> None:
+        def worker() -> None:
+            if not is_easyeffects_running():
+                spawn_detached(["easyeffects", "--service-mode"])
+                time.sleep(0.8)
+            self._set_status("EasyEffects en ejecución en segundo plano.")
+            self._refresh_mic_state_async()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_ee_load_preset(self, _btn: Gtk.Button) -> None:
+        if not self._ee_presets:
+            self._set_status("No hay perfiles en ~/.local/share/easyeffects/input/.")
+            return
+        idx = self.ee_preset_dd.get_selected()
+        if idx >= len(self._ee_presets):
+            return
+        preset_name = self._ee_presets[idx]
+
+        def worker() -> None:
+            if not shutil.which("easyeffects"):
+                self._set_status("EasyEffects no está instalado.")
+                return
+            if not is_easyeffects_running():
+                spawn_detached(["easyeffects", "--service-mode"])
+                time.sleep(1.0)
+            res = subprocess.run(
+                ["easyeffects", "--load-preset", preset_name],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            if res.returncode == 0:
+                self._set_status(f"EasyEffects: perfil '{preset_name}' cargado.")
+            else:
+                self._set_status("No se pudo cargar el perfil en EasyEffects.")
+            self._refresh_mic_state_async()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # Barra inferior fija: Modo Estudio / Fin de sesión / OBS Studio
+    # ------------------------------------------------------------------
+    def _build_bottom_bar(self) -> Gtk.Widget:
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.set_homogeneous(True)
+
+        btn_studio = Gtk.Button(label="Modo Estudio")
+        btn_studio.add_css_class("suggested-action")
+        btn_studio.connect("clicked", self._on_studio_mode)
+
+        btn_end = Gtk.Button(label="Fin de sesión")
+        btn_end.connect("clicked", self._on_end_session)
+
+        btn_obs = Gtk.Button(label="Abrir OBS Studio")
+        btn_obs.connect("clicked", lambda _b: self._launch_app(["obs"], "OBS Studio"))
+
+        bar.append(btn_studio)
+        bar.append(btn_end)
+        bar.append(btn_obs)
+        return bar
+
+    def _on_studio_mode(self, _btn: Gtk.Button) -> None:
+        _on, brightness, kelvin = self._neewer_values()
+        target_mic = self._primary_mic
+        self._updating_neewer = True
+        self._updating_mic = True
+        try:
+            self.nw_power_switch.set_active(True)
+            self.mic_active_switch.set_active(True)
+        finally:
+            self._updating_neewer = False
+            self._updating_mic = False
+
+        def worker() -> None:
+            notes: list[str] = []
+            with self._neewer_lock:
+                try:
+                    nw.send_state(True, brightness, kelvin)
+                    notes.append(f"Neewer {brightness}%/{kelvin}K")
+                except OSError:
+                    notes.append("Neewer sin conexión")
+            if target_mic:
+                with self._audio_lock:
+                    subprocess.run(
+                        ["pactl", "set-source-mute", target_mic, "0"],
+                        capture_output=True,
+                        env=_c_env(),
+                        timeout=5,
+                        check=False,
+                    )
+                    notes.append("Micrófono activo")
+            if shutil.which("easyeffects") and not is_easyeffects_running():
+                spawn_detached(["easyeffects", "--service-mode"])
+                time.sleep(0.8)
+                notes.append("EasyEffects activo")
+            self._set_status("Modo Estudio: " + " · ".join(notes))
+            self._refresh_mic_state_async()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_end_session(self, _btn: Gtk.Button) -> None:
+        _on, brightness, kelvin = self._neewer_values()
+        target_mic = self._primary_mic
+        self._updating_neewer = True
+        self._updating_mic = True
+        try:
+            self.nw_power_switch.set_active(False)
+            self.mic_active_switch.set_active(False)
+        finally:
+            self._updating_neewer = False
+            self._updating_mic = False
+
+        def worker() -> None:
+            notes: list[str] = []
+            with self._neewer_lock:
+                try:
+                    nw.send_state(False, brightness, kelvin)
+                    notes.append("Neewer apagado")
+                except OSError:
+                    notes.append("Neewer sin conexión")
+            if target_mic:
+                with self._audio_lock:
+                    subprocess.run(
+                        ["pactl", "set-source-mute", target_mic, "1"],
+                        capture_output=True,
+                        env=_c_env(),
+                        timeout=5,
+                        check=False,
+                    )
+                    notes.append("Micrófono silenciado")
+            self._set_status("Fin de sesión: " + " · ".join(notes))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _launch_app(self, cmd: list[str], name: str) -> None:
+        if spawn_detached(cmd):
+            self._set_status(f"Abriendo {name}...")
+        else:
+            self._set_status(f"{name} ({cmd[0]}) no está instalado.")
+
+
+class StudioControlApp(Gtk.Application):
+    """Aplicación GTK4 principal de Studio Control."""
+
+    def __init__(self) -> None:
+        super().__init__(application_id="org.local.StudioControl")
+
+    def do_activate(self) -> None:
+        win = self.props.active_window
+        if not win:
+            win = StudioControlWindow(self)
+        win.present()
+
+
+def main() -> int:
+    """Punto de entrada de Studio Control."""
+    app = StudioControlApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""CLI para controlar el foco LED Neewer PL81 Pro por USB."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+LIB_DIR = str(Path(__file__).resolve().parent)
+if LIB_DIR not in sys.path:
+    sys.path.insert(0, LIB_DIR)
+
+import neewer_pl81 as nw
+
+
+def format_state(state: dict, port: str) -> str:
+    """Formatea el estado del foco para mostrarlo por terminal."""
+    power = "Encendido" if state["power"] else "Apagado"
+    return (
+        f"Estado: {power}\n"
+        f"Brillo: {state['brightness']} %\n"
+        f"Temperatura: {state['temperature']} K\n"
+        f"Puerto: {port}"
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construye el analizador de argumentos de línea de comandos."""
+    parser = argparse.ArgumentParser(
+        prog="neewer-pl81",
+        description="Controla el foco LED Neewer PL81 Pro por USB serie.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    for cmd_name, help_text in (
+        ("on", "Enciende el foco con el último brillo y temperatura guardados"),
+        ("off", "Apaga el foco"),
+        ("toggle", "Alterna entre encendido y apagado"),
+        ("status", "Muestra el estado guardado y el puerto detectado"),
+    ):
+        p = sub.add_parser(cmd_name, help=help_text)
+        p.add_argument("-d", "--device", default=None, help="Ruta del puerto serie (opcional)")
+
+    p_set = sub.add_parser("set", help="Ajusta brillo, temperatura o perfil (enciende el foco)")
+    p_set.add_argument(
+        "-b",
+        "--brightness",
+        type=int,
+        default=None,
+        help="Nivel de brillo (0-100)",
+    )
+    p_set.add_argument(
+        "-t",
+        "--temperature",
+        type=int,
+        default=None,
+        help="Temperatura de color en Kelvin (2900-7000)",
+    )
+    p_set.add_argument(
+        "-p",
+        "--profile",
+        choices=tuple(nw.PROFILES.keys()),
+        default=None,
+        help="Perfil predefinido (cold, sunlight, afternoon, sunset, candle)",
+    )
+    p_set.add_argument("-d", "--device", default=None, help="Ruta del puerto serie (opcional)")
+
+    return parser
+
+
+def main() -> int:
+    """Punto de entrada principal de la CLI."""
+    parser = build_parser()
+    args = parser.parse_args()
+
+    state = nw.load_state()
+    port = nw.resolve_port(args.device)
+
+    if args.command == "status":
+        exists = "conectado" if os.path.exists(port) else "no encontrado"
+        print(format_state(state, f"{port} ({exists})"))
+        return 0
+
+    try:
+        if args.command == "on":
+            new_state = nw.send_state(True, state["brightness"], state["temperature"], port=args.device)
+        elif args.command == "off":
+            new_state = nw.send_state(False, state["brightness"], state["temperature"], port=args.device)
+        elif args.command == "toggle":
+            new_state = nw.send_state(not state["power"], state["brightness"], state["temperature"], port=args.device)
+        elif args.command == "set":
+            brightness = state["brightness"]
+            temperature = state["temperature"]
+            if args.profile:
+                prof = nw.PROFILES[args.profile]
+                brightness = prof["brightness"]
+                temperature = prof["temperature"]
+            if args.brightness is not None:
+                brightness = nw.clamp(args.brightness, nw.MIN_BRIGHTNESS, nw.MAX_BRIGHTNESS)
+            if args.temperature is not None:
+                temperature = nw.clamp(args.temperature, nw.MIN_TEMPERATURE, nw.MAX_TEMPERATURE)
+            new_state = nw.send_state(True, brightness, temperature, port=args.device)
+        else:
+            parser.print_help()
+            return 2
+    except PermissionError:
+        print(
+            f"Error de permisos al abrir {port}.\n"
+            "Asegúrate de tener aplicada la regla udev (70-neewer-pl81.rules) "
+            "o haber reiniciado sesión tras añadirte al grupo 'uucp'.",
+            file=sys.stderr,
+        )
+        return 1
+    except FileNotFoundError:
+        print(
+            f"No se encontró el foco USB en {port}.\n"
+            "Comprueba que el dongle USB 2,4 GHz esté conectado.",
+            file=sys.stderr,
+        )
+        return 1
+    except OSError as exc:
+        print(f"Error de comunicación con {port}: {exc}", file=sys.stderr)
+        return 1
+
+    print(format_state(new_state, port))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
