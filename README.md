@@ -27,6 +27,22 @@ Centro de control unificado en **GTK4** para escritorio Linux (pensado para **Ar
 
 ---
 
+## Capturas
+
+| Botonera compacta | Guion (modo escaleta) |
+| :---: | :---: |
+| <img src="docs/botonera.png" alt="Botonera compacta" width="280"> | <img src="docs/guion-escaleta.png" alt="Guion en modo escaleta" width="380"> |
+
+| Guion (modo prompter) | Luz Neewer PL81 Pro |
+| :---: | :---: |
+| <img src="docs/guion-prompter.png" alt="Guion en modo prompter" width="380"> | <img src="docs/luz-neewer.png" alt="Control de foco Neewer PL81 Pro" width="380"> |
+
+| Cámara OBSBOT Tiny SE | Micrófono (PipeWire y EasyEffects) |
+| :---: | :---: |
+| <img src="docs/camara-obsbot.png" alt="Control de cámara OBSBOT Tiny SE" width="380"> | <img src="docs/microfono.png" alt="Control de micrófono PipeWire y EasyEffects" width="380"> |
+
+---
+
 ## Requisitos en Arch Linux
 
 ```bash
