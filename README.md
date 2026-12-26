@@ -6,6 +6,7 @@ Centro de control unificado en **GTK4** para escritorio Linux (pensado para **Ar
    - App unificada (`studio-control`), app independiente (`neewer-pl81-gui`) y CLI (`neewer-pl81`).
    - Encendido/apagado, brillo (`0–100 %`), temperatura (`2900–7000 K`) y 5 perfiles rápidos (`Fría`, `Luz día`, `Tarde`, `Atardecer`, `Vela`).
 2. **Webcam OBSBOT Tiny SE:**
+   - Encendido y apagado rápido (**modo reposo/privacidad**) mediante UVC Extension Unit directo (`ioctl`), integrado también en **Modo Estudio** y **Fin de sesión** sin bloquear OBS Studio ni el navegador.
    - **Joystick 2D** y **Zoom** instantáneos por **V4L2 directo (`ioctl`)** en menos de 1 ms, compatibles con OBS Studio / navegador abiertos sin bloquear la cámara ni sufrir retardo.
    - Botones de centrado rápido y **3 presets de encuadre (`P1`, `P2`, `P3`)**.
    - Controles de **Seguimiento IA**, **Modo IA**, **Encuadre**, **Velocidad**, **Auto-Zoom**, **FOV**, **HDR**, **Enfoque** y **Exposición facial** sincronizados mediante `obsbot-cli`.

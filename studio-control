@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import glob
 import json
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import Callable
 
@@ -23,12 +25,17 @@ LIB_DIR = str(Path(__file__).resolve().parent)
 if LIB_DIR not in sys.path:
     sys.path.insert(0, LIB_DIR)
 
+import cairo
 import gi
 
+gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
-from gi.repository import GLib, Gtk
+gi.require_version("Pango", "1.0")
+from gi.repository import Gdk, GLib, Gtk, Pango
 
 import neewer_pl81 as nw
+import obs_ws_client as obsws
+import prompter_window as prompter
 
 OBSBOT_CONF = Path.home() / ".config" / "obsbot-control" / "settings.conf"
 OBSBOT_VIDEO_FALLBACK = "/dev/video0"
@@ -40,9 +47,29 @@ VIDIOC_S_CTRL = 0xC008561C
 
 V4L2_CID_PAN_ABSOLUTE = 0x009A0908
 V4L2_CID_TILT_ABSOLUTE = 0x009A0909
+V4L2_CID_FOCUS_ABSOLUTE = 0x009A090A
+V4L2_CID_FOCUS_AUTO = 0x009A090C
 V4L2_CID_ZOOM_ABSOLUTE = 0x009A090D
 V4L2_CID_PAN_SPEED = 0x009A0920
 V4L2_CID_TILT_SPEED = 0x009A0921
+
+UVCIOC_CTRL_QUERY = 0xC0107521
+UVC_SET_CUR = 0x01
+UVC_GET_CUR = 0x81
+UVC_GET_LEN = 0x85
+
+OBSBOT_XU_UNITS = (2, 3)
+OBSBOT_XU_CMD_SELECTOR = 2
+OBSBOT_XU_STATUS_SELECTOR = 6
+OBSBOT_XU_PACKET_SIZE = 60
+
+PTZ_PAN_MIN = -468000
+PTZ_PAN_MAX = 468000
+PTZ_TILT_MIN = -324000
+PTZ_TILT_MAX = 324000
+PTZ_STEP = 3600  # 1 grado en segundos de arco V4L2
+PTZ_SAFE_TILT_MIN = -180000  # -50° (excluye la zona de reposo/privacidad ~ -84°)
+PTZ_SAFE_TILT_MAX = PTZ_TILT_MAX
 
 AI_MODES = [
     ("0", "Ninguno"),
@@ -161,6 +188,283 @@ def v4l2_center_gimbal() -> bool:
     ok1 = v4l2_set_ctrl(V4L2_CID_PAN_ABSOLUTE, 0)
     ok2 = v4l2_set_ctrl(V4L2_CID_TILT_ABSOLUTE, 0)
     return ok1 and ok2
+
+
+def v4l2_get_autofocus() -> bool | None:
+    """Lee el estado de V4L2_CID_FOCUS_AUTO (0x009a090c) sin abrir flujo de vídeo."""
+    val = v4l2_get_ctrl(V4L2_CID_FOCUS_AUTO)
+    if val is None:
+        return None
+    return bool(val)
+
+
+def v4l2_set_autofocus(enabled: bool) -> bool:
+    """Activa o bloquea el autoenfoque continuo vía V4L2 sin sobrescribir focus_absolute."""
+    return v4l2_set_ctrl(V4L2_CID_FOCUS_AUTO, 1 if enabled else 0)
+
+
+# ----------------------------------------------------------------------
+# Control UVC Extension Unit (reposo / privacidad) para OBSBOT
+# ----------------------------------------------------------------------
+_obsbot_xu_seq_lock = threading.Lock()
+_obsbot_xu_seq = 0
+
+
+class _UvcXuControlQuery(ctypes.Structure):
+    _fields_ = [
+        ("unit", ctypes.c_uint8),
+        ("selector", ctypes.c_uint8),
+        ("query", ctypes.c_uint8),
+        ("size", ctypes.c_uint16),
+        ("data", ctypes.c_void_p),
+    ]
+
+
+def _next_obsbot_xu_seq() -> int:
+    global _obsbot_xu_seq
+    with _obsbot_xu_seq_lock:
+        _obsbot_xu_seq = (_obsbot_xu_seq % 0xFFFF) + 1
+        return _obsbot_xu_seq
+
+
+def _obsbot_crc16(data: bytes) -> int:
+    """Calcula el CRC-16 del protocolo Remo usado por las cámaras OBSBOT."""
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if (crc & 1) else (crc >> 1)
+    return (~crc) & 0xFFFF
+
+
+def _obsbot_xu_find_unit(fd: int, selector: int = OBSBOT_XU_CMD_SELECTOR) -> int | None:
+    """Detecta la unidad UVC Extension Unit válida con paquetes de 60 bytes."""
+    len_buf = (ctypes.c_uint8 * 2)()
+    for unit in OBSBOT_XU_UNITS:
+        query = _UvcXuControlQuery(
+            unit,
+            selector,
+            UVC_GET_LEN,
+            2,
+            ctypes.addressof(len_buf),
+        )
+        try:
+            fcntl.ioctl(fd, UVCIOC_CTRL_QUERY, query)
+        except OSError:
+            continue
+        length = len_buf[0] | (len_buf[1] << 8)
+        if length == OBSBOT_XU_PACKET_SIZE:
+            return unit
+    return None
+
+
+def obsbot_xu_get_status() -> bytes | None:
+    """Lee los 60 bytes de estado en vivo (selector 6) vía UVC XU sin abrir vídeo."""
+    dev = resolve_obsbot_video()
+    try:
+        fd = os.open(dev, os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        unit = _obsbot_xu_find_unit(fd, OBSBOT_XU_STATUS_SELECTOR)
+        if unit is None:
+            return None
+        buf = (ctypes.c_uint8 * OBSBOT_XU_PACKET_SIZE)()
+        query = _UvcXuControlQuery(
+            unit,
+            OBSBOT_XU_STATUS_SELECTOR,
+            UVC_GET_CUR,
+            OBSBOT_XU_PACKET_SIZE,
+            ctypes.addressof(buf),
+        )
+        fcntl.ioctl(fd, UVCIOC_CTRL_QUERY, query)
+        return bytes(buf)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def obsbot_is_awake() -> bool | None:
+    """Devuelve True si la cámara está activa, False si en reposo o None si no responde."""
+    status = obsbot_xu_get_status()
+    if status is None or len(status) < 3:
+        return None
+    return status[2] == 0
+
+
+def _build_obsbot_xu_v3_packet(
+    dst_v3: int,
+    cmd_set_v3: int,
+    cmd_id_v3: int,
+    payload: bytes,
+    seq: int,
+    hdr_flag: int = 0x25,
+) -> bytes:
+    """Construye un paquete Remo V3 de 60 bytes con CRC-16 en cabecera y carga útil."""
+    buf = bytearray(OBSBOT_XU_PACKET_SIZE)
+    buf[0] = 0xAA
+    buf[1] = hdr_flag & 0xFF
+    struct.pack_into("<H", buf, 2, seq & 0xFFFF)
+    struct.pack_into("<H", buf, 4, 12)
+    buf[6:8] = b"\x00\x00"
+    buf[8] = 0x0A
+    buf[9] = dst_v3 & 0xFF
+    buf[10] = (cmd_set_v3 & 0x3F) | ((cmd_id_v3 & 0x03) << 6)
+    buf[11] = (cmd_id_v3 >> 2) & 0xFF
+    struct.pack_into("<H", buf, 6, _obsbot_crc16(bytes(buf[0:12])))
+    struct.pack_into("<H", buf, 12, len(payload))
+    buf[14:16] = b"\x00\x00"
+    if payload:
+        buf[16 : 16 + len(payload)] = payload
+    struct.pack_into("<H", buf, 14, _obsbot_crc16(bytes(buf[12 : 16 + len(payload)])))
+    return bytes(buf)
+
+
+def _build_obsbot_run_status_packet(sleep: bool, seq: int) -> bytes:
+    """Construye el paquete V3 cameraSetDevRunStatusR (60 bytes) para reposo o activación."""
+    return _build_obsbot_xu_v3_packet(
+        0x02,
+        0x02,
+        0x283,
+        struct.pack("<I", 1 if sleep else 0),
+        seq,
+        hdr_flag=0x25,
+    )
+
+
+def obsbot_xu_get_gimbal_attitude(
+    retries: int = 15,
+    delay_s: float = 0.015,
+) -> tuple[float, float, float] | None:
+    """Lee la orientación real del gimbal (roll, pitch, yaw) en grados vía UVC XU."""
+    dev = resolve_obsbot_video()
+    try:
+        fd = os.open(dev, os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        unit = _obsbot_xu_find_unit(fd, OBSBOT_XU_CMD_SELECTOR)
+        if unit is None:
+            return None
+        seq = _next_obsbot_xu_seq()
+        pkt = _build_obsbot_xu_v3_packet(0x03, 0x03, 0x001, b"", seq, hdr_flag=0x21)
+        tx_buf = (ctypes.c_uint8 * OBSBOT_XU_PACKET_SIZE)(*pkt)
+        tx_query = _UvcXuControlQuery(
+            unit,
+            OBSBOT_XU_CMD_SELECTOR,
+            UVC_SET_CUR,
+            OBSBOT_XU_PACKET_SIZE,
+            ctypes.addressof(tx_buf),
+        )
+        fcntl.ioctl(fd, UVCIOC_CTRL_QUERY, tx_query)
+
+        rx_buf = (ctypes.c_uint8 * OBSBOT_XU_PACKET_SIZE)()
+        rx_query = _UvcXuControlQuery(
+            unit,
+            OBSBOT_XU_CMD_SELECTOR,
+            UVC_GET_CUR,
+            OBSBOT_XU_PACKET_SIZE,
+            ctypes.addressof(rx_buf),
+        )
+        for _ in range(retries):
+            time.sleep(delay_s)
+            fcntl.ioctl(fd, UVCIOC_CTRL_QUERY, rx_query)
+            raw = bytes(rx_buf)
+            if raw[0] != 0xAA:
+                continue
+            rseq = struct.unpack_from("<H", raw, 2)[0]
+            hlen = struct.unpack_from("<H", raw, 4)[0]
+            if hlen != 12 or rseq != seq:
+                continue
+            hdr_crc = struct.unpack_from("<H", raw, 6)[0]
+            if _obsbot_crc16(raw[0:6] + b"\x00\x00" + raw[8:12]) != hdr_crc:
+                continue
+            plen = struct.unpack_from("<H", raw, 12)[0]
+            if not (12 <= plen <= OBSBOT_XU_PACKET_SIZE - 16):
+                continue
+            pay_crc = struct.unpack_from("<H", raw, 14)[0]
+            if _obsbot_crc16(raw[12:14] + b"\x00\x00" + raw[16 : 16 + plen]) != pay_crc:
+                continue
+            roll_raw, pitch_raw, yaw_raw = struct.unpack_from("<hhh", raw, 16 + 6)
+            return (roll_raw * 0.01, pitch_raw * 0.01, yaw_raw * 0.01)
+        return None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def obsbot_set_power(active: bool) -> bool:
+    """Activa la cámara (True) o la pone en modo reposo/privacidad (False) vía UVC XU."""
+    if not active:
+        v4l2_set_ptz_speed(0, 0)
+    dev = resolve_obsbot_video()
+    try:
+        fd = os.open(dev, os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        unit = _obsbot_xu_find_unit(fd, OBSBOT_XU_CMD_SELECTOR)
+        if unit is None:
+            return False
+        pkt = _build_obsbot_run_status_packet(sleep=not active, seq=_next_obsbot_xu_seq())
+        buf = (ctypes.c_uint8 * OBSBOT_XU_PACKET_SIZE)(*pkt)
+        query = _UvcXuControlQuery(
+            unit,
+            OBSBOT_XU_CMD_SELECTOR,
+            UVC_SET_CUR,
+            OBSBOT_XU_PACKET_SIZE,
+            ctypes.addressof(buf),
+        )
+        fcntl.ioctl(fd, UVCIOC_CTRL_QUERY, query)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def is_safe_ptz_tilt(tilt: int) -> bool:
+    """Indica si el valor V4L2 tilt_absolute está fuera de la zona de reposo/privacidad."""
+    return PTZ_SAFE_TILT_MIN <= tilt <= PTZ_SAFE_TILT_MAX
+
+
+def obsbot_attitude_to_v4l2(pitch_deg: float, yaw_deg: float) -> tuple[int, int]:
+    """Convierte ángulos físicos del gimbal (grados) a unidades V4L2 (pan, tilt)."""
+    pan = max(PTZ_PAN_MIN, min(PTZ_PAN_MAX, int(round(yaw_deg)) * PTZ_STEP))
+    tilt = max(PTZ_TILT_MIN, min(PTZ_TILT_MAX, int(round(-pitch_deg)) * PTZ_STEP))
+    return pan, tilt
+
+
+def obsbot_get_live_ptz() -> tuple[int, int, int] | None:
+    """Lee la posición física real vía UVC XU y el zoom actual vía V4L2."""
+    attitude = obsbot_xu_get_gimbal_attitude()
+    if attitude is None:
+        return None
+    _roll_deg, pitch_deg, yaw_deg = attitude
+    pan, tilt = obsbot_attitude_to_v4l2(pitch_deg, yaw_deg)
+    raw_zoom = v4l2_get_ctrl(V4L2_CID_ZOOM_ABSOLUTE)
+    zoom = max(0, min(12, raw_zoom if raw_zoom is not None else 0))
+    return (pan, tilt, zoom)
+
+
+def find_unsafe_ptz_presets(presets: dict[str, dict[str, int]]) -> list[str]:
+    """Devuelve los IDs de presets con inclinación inválida o en zona de reposo."""
+    unsafe: list[str] = []
+    for pid in sorted(presets):
+        preset = presets[pid]
+        if not isinstance(preset, dict):
+            unsafe.append(pid)
+            continue
+        try:
+            tilt = int(preset["tilt"])
+        except (KeyError, TypeError, ValueError):
+            unsafe.append(pid)
+            continue
+        if not is_safe_ptz_tilt(tilt):
+            unsafe.append(pid)
+    return unsafe
 
 
 def load_ptz_presets(path: Path = PTZ_PRESETS_PATH) -> dict[str, dict[str, int]]:
@@ -345,6 +649,119 @@ def is_easyeffects_running() -> bool:
     """Comprueba si EasyEffects está ejecutándose."""
     res = subprocess.run(["pgrep", "-x", "easyeffects"], capture_output=True, timeout=3, check=False)
     return res.returncode == 0
+
+
+def is_obs_running() -> bool:
+    """Comprueba si OBS Studio está ejecutándose."""
+    res = subprocess.run(["pgrep", "-x", "obs"], capture_output=True, timeout=3, check=False)
+    return res.returncode == 0
+
+
+PLASMA_PREVIEWS_JS = """
+var action = "{action}";
+var panelsList = panels();
+var targets = [];
+
+for (var i = 0; i < panelsList.length; i++) {{
+    var widgets = panelsList[i].widgets();
+    for (var j = 0; j < widgets.length; j++) {{
+        var w = widgets[j];
+        if (w.type === "org.kde.plasma.icontasks" || w.type === "org.kde.plasma.taskmanager") {{
+            targets.push(w);
+        }}
+    }}
+}}
+
+if (targets.length === 0) {{
+    print("NO_TASKMANAGER");
+}} else {{
+    targets[0].currentConfigGroup = ["General"];
+    var raw = targets[0].readConfig("showToolTips", true);
+    var current = (raw === true || raw === "true" || raw === 1 || raw === "1");
+    if (action === "status") {{
+        print(current ? "ON" : "OFF");
+    }} else {{
+        var nextVal = (action === "on") ? true : (action === "off" ? false : !current);
+        for (var k = 0; k < targets.length; k++) {{
+            targets[k].currentConfigGroup = ["General"];
+            targets[k].writeConfig("showToolTips", nextVal);
+            if (typeof targets[k].reloadConfig === "function") {{
+                targets[k].reloadConfig();
+            }}
+        }}
+        print(nextVal ? "ON" : "OFF");
+    }}
+}}
+"""
+
+
+def _parse_previews_output(raw: str) -> bool | None:
+    cleaned = raw.strip().upper()
+    if cleaned == "ON":
+        return True
+    if cleaned == "OFF":
+        return False
+    return None
+
+
+def run_plasma_previews(action: str = "status") -> bool | None:
+    """Consulta o alterna las miniaturas (showToolTips) del gestor de tareas de KDE Plasma."""
+    if action not in {"status", "toggle", "on", "off"}:
+        return None
+    helper = shutil.which("plasma-previews")
+    if not helper:
+        fallback = Path.home() / ".local" / "bin" / "plasma-previews"
+        if fallback.is_file() and os.access(fallback, os.X_OK):
+            helper = str(fallback)
+    try:
+        if helper:
+            res = subprocess.run(
+                [helper, action],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                check=False,
+            )
+            if res.returncode == 0:
+                return _parse_previews_output(res.stdout)
+            return None
+
+        qdbus_bin = shutil.which("qdbus6") or shutil.which("qdbus")
+        if not qdbus_bin:
+            return None
+        script = PLASMA_PREVIEWS_JS.format(action=action)
+        res = subprocess.run(
+            [
+                qdbus_bin,
+                "org.kde.plasmashell",
+                "/PlasmaShell",
+                "org.kde.PlasmaShell.evaluateScript",
+                script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            check=False,
+        )
+        if res.returncode == 0:
+            return _parse_previews_output(res.stdout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return None
+
+
+def wait_obsbot_awake(timeout_s: float = 4.0, settle_s: float = 2.2) -> bool:
+    """Espera de forma no bloqueante (usar en hilo) a que la OBSBOT despierte y estabilice."""
+    deadline = time.monotonic() + max(0.2, timeout_s)
+    awake = False
+    while time.monotonic() < deadline:
+        if obsbot_is_awake() is True:
+            awake = True
+            break
+        time.sleep(0.2)
+    if awake and settle_s > 0:
+        time.sleep(settle_s)
+    return awake
 
 
 def spawn_detached(cmd: list[str]) -> bool:
@@ -542,6 +959,847 @@ class PTZJoystick(Gtk.DrawingArea):
         cr.stroke()
 
 
+_SCENE_PREFIX_RE = re.compile(r"^\s*(\d+)(?:[\.\)\-:]|\s|$)")
+
+
+def normalize_scene_name(name: str) -> str:
+    """Normaliza un nombre de escena a minúsculas sin tildes para emparejar iconos."""
+    decomposed = unicodedata.normalize("NFD", name.casefold())
+    return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+
+
+def classify_scene_icon(scene_name: str) -> str:
+    """Clasifica una escena OBS en uno de los 5 pictogramas vectoriales o 'generic'."""
+    norm = normalize_scene_name(scene_name)
+    match = _SCENE_PREFIX_RE.match(scene_name)
+    prefix = int(match.group(1)) if match else None
+
+    if "portada" in norm or re.search(r"\b(?:inicio|intro)\b", norm):
+        return "intro"
+    if (
+        "cierre" in norm
+        or "outro" in norm
+        or "despedida" in norm
+        or re.search(r"\bfin(?:al)?\b", norm)
+    ):
+        return "outro"
+
+    has_screen = "pantalla" in norm
+    has_cam = ("camara" in norm) or bool(re.search(r"\bcam\b", norm))
+    has_pip = bool(re.search(r"\bpip\b", norm))
+    has_presenter = has_cam or ("present" in norm) or ("estudio" in norm)
+
+    if has_pip or (has_screen and has_cam):
+        return "pip"
+    if has_screen and not has_cam:
+        return "screen"
+    if has_presenter and not has_screen:
+        return "camera"
+
+    return {
+        1: "intro",
+        2: "camera",
+        3: "pip",
+        4: "screen",
+        5: "outro",
+    }.get(prefix, "generic")
+
+
+def compute_scene_grid_columns(scene_count: int) -> int:
+    """Devuelve 1 fila hasta 5 escenas y 2 filas equilibradas si hay más de 5."""
+    if scene_count <= 5:
+        return max(1, scene_count)
+    return (scene_count + 1) // 2
+
+
+def needs_camera_sleep_confirmation(target_active: bool, obs_running: bool) -> bool:
+    """Indica si poner la cámara en reposo requiere confirmación por estar OBS abierto."""
+    return (not target_active) and obs_running
+
+
+def plan_camera_power_toggle(current_active: bool, obs_running: bool) -> tuple[bool, bool]:
+    """Calcula (nuevo_estado, requiere_confirmacion) al alternar la cámara física."""
+    target_active = not current_active
+    return target_active, needs_camera_sleep_confirmation(target_active, obs_running)
+
+
+def camera_deck_visual_state(cam_active: bool) -> tuple[str, str, bool]:
+    """Devuelve (icon_name, tooltip, is_off_alert) para el botón Cámara de la botonera."""
+    if cam_active:
+        return ("camera-video-symbolic", "Cámara OBSBOT: ON (activa)", False)
+    return ("camera-disabled-symbolic", "Cámara OBSBOT: OFF (en reposo)", True)
+
+
+def _cairo_rounded_rect(
+    cr: object, x: float, y: float, w: float, h: float, r: float
+) -> None:
+    """Traza un rectángulo con esquinas redondeadas en Cairo."""
+    rr = max(0.0, min(r, w / 2.0, h / 2.0))
+    cr.new_sub_path()
+    cr.arc(x + w - rr, y + rr, rr, -math.pi / 2.0, 0.0)
+    cr.arc(x + w - rr, y + h - rr, rr, 0.0, math.pi / 2.0)
+    cr.arc(x + rr, y + h - rr, rr, math.pi / 2.0, math.pi)
+    cr.arc(x + rr, y + rr, rr, math.pi, 1.5 * math.pi)
+    cr.close_path()
+
+
+def draw_scene_pictogram(
+    cr: object,
+    kind: str,
+    width: int,
+    height: int,
+    rgba: tuple[float, float, float, float],
+) -> None:
+    """Dibuja un pictograma vectorial minimalista de escena en un lienzo lógico 18×18."""
+    w = max(1.0, float(width))
+    h = max(1.0, float(height))
+    side = min(w, h)
+    scale = side / 18.0
+    ox = (w - side) / 2.0
+    oy = (h - side) / 2.0
+    r, g, b, a = rgba
+
+    cr.save()
+    cr.translate(ox, oy)
+    cr.scale(scale, scale)
+    cr.set_source_rgba(r, g, b, a)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+    cr.set_line_width(1.45)
+
+    if kind == "intro":
+        # Marco con franja superior y dos líneas centradas de título
+        _cairo_rounded_rect(cr, 1.5, 2.5, 15.0, 13.0, 1.8)
+        cr.stroke()
+        cr.save()
+        _cairo_rounded_rect(cr, 1.5, 2.5, 15.0, 13.0, 1.8)
+        cr.clip()
+        cr.rectangle(1.5, 2.5, 15.0, 3.5)
+        cr.set_source_rgba(r, g, b, a * 0.22)
+        cr.fill()
+        cr.restore()
+        cr.set_source_rgba(r, g, b, a)
+        cr.move_to(1.8, 6.0)
+        cr.line_to(16.2, 6.0)
+        cr.stroke()
+        cr.set_line_width(1.4)
+        cr.move_to(4.5, 9.6)
+        cr.line_to(13.5, 9.6)
+        cr.stroke()
+        cr.move_to(6.2, 12.6)
+        cr.line_to(11.8, 12.6)
+        cr.stroke()
+    elif kind == "camera":
+        # Marco con silueta centrada de cabeza y hombros
+        cr.save()
+        _cairo_rounded_rect(cr, 1.5, 2.5, 15.0, 13.0, 1.8)
+        cr.clip()
+        cr.arc(9.0, 7.6, 2.6, 0.0, 2.0 * math.pi)
+        cr.fill()
+        cr.save()
+        cr.translate(9.0, 15.5)
+        cr.scale(5.4, 4.3)
+        cr.arc(0.0, 0.0, 1.0, math.pi, 2.0 * math.pi)
+        cr.close_path()
+        cr.fill()
+        cr.restore()
+        cr.restore()
+        _cairo_rounded_rect(cr, 1.5, 2.5, 15.0, 13.0, 1.8)
+        cr.stroke()
+    elif kind == "pip":
+        # Marco de pantalla con recuadro relleno en esquina inferior derecha
+        _cairo_rounded_rect(cr, 1.5, 2.5, 15.0, 13.0, 1.8)
+        cr.stroke()
+        _cairo_rounded_rect(cr, 9.5, 9.0, 5.2, 4.6, 1.0)
+        cr.fill()
+    elif kind == "screen":
+        # Monitor despejado con pie corto
+        _cairo_rounded_rect(cr, 1.5, 2.0, 15.0, 10.5, 1.6)
+        cr.stroke()
+        cr.move_to(9.0, 12.5)
+        cr.line_to(9.0, 15.2)
+        cr.stroke()
+        cr.move_to(5.6, 15.4)
+        cr.line_to(12.4, 15.4)
+        cr.stroke()
+    elif kind == "outro":
+        # Marco abierto (puerta) con flecha de salida hacia la derecha
+        rr = 1.8
+        cr.new_path()
+        cr.move_to(11.0, 2.8)
+        cr.line_to(2.0 + rr, 2.8)
+        cr.arc_negative(2.0 + rr, 2.8 + rr, rr, -math.pi / 2.0, math.pi)
+        cr.line_to(2.0, 15.2 - rr)
+        cr.arc_negative(2.0 + rr, 15.2 - rr, rr, math.pi, math.pi / 2.0)
+        cr.line_to(11.0, 15.2)
+        cr.stroke()
+        cr.move_to(7.2, 9.0)
+        cr.line_to(15.8, 9.0)
+        cr.stroke()
+        cr.move_to(12.6, 5.8)
+        cr.line_to(16.0, 9.0)
+        cr.line_to(12.6, 12.2)
+        cr.stroke()
+    else:
+        # Icono genérico de escena
+        _cairo_rounded_rect(cr, 2.0, 3.0, 14.0, 12.0, 1.8)
+        cr.stroke()
+        cr.new_path()
+        cr.move_to(7.6, 6.2)
+        cr.line_to(12.2, 9.0)
+        cr.line_to(7.6, 11.8)
+        cr.close_path()
+        cr.fill()
+
+    cr.restore()
+
+
+class SceneIconArea(Gtk.DrawingArea):
+    """Pictograma vectorial Cairo adaptativo al tema claro/oscuro y al estado activo."""
+
+    def __init__(self, kind: str, size: int = 18) -> None:
+        super().__init__()
+        self._kind = kind
+        self.set_content_width(size)
+        self.set_content_height(size)
+        self.set_halign(Gtk.Align.CENTER)
+        self.set_valign(Gtk.Align.CENTER)
+        self.set_draw_func(self._on_draw)
+
+    def _on_draw(self, _area: Gtk.DrawingArea, cr: object, width: int, height: int) -> None:
+        color = self.get_color()
+        draw_scene_pictogram(
+            cr,
+            self._kind,
+            width,
+            height,
+            (color.red, color.green, color.blue, color.alpha),
+        )
+
+
+_DECK_CSS_INSTALLED = False
+
+_DECK_CSS = """
+.deck-header {
+    min-height: 26px;
+    padding: 0 4px;
+}
+.deck-header-title {
+    font-size: 10.5px;
+    font-weight: 700;
+}
+.deck-header-btn {
+    padding: 2px 5px;
+    min-height: 22px;
+    min-width: 0;
+    font-size: 10.5px;
+}
+.deck-conn-dot {
+    font-size: 10.5px;
+    font-weight: 700;
+}
+.deck-btn {
+    padding: 3px 6px;
+    min-height: 26px;
+    min-width: 0;
+    font-size: 11px;
+    font-weight: 500;
+}
+.deck-icon-btn {
+    padding: 3px 4px;
+    min-height: 26px;
+    min-width: 0;
+}
+.deck-scene-btn {
+    padding: 3px 4px;
+    min-height: 26px;
+    min-width: 0;
+}
+.deck-vcam-btn {
+    padding: 3px 5px;
+    min-height: 26px;
+    min-width: 0;
+    font-size: 10.5px;
+    font-weight: 600;
+}
+.deck-rec-label {
+    font-variant-numeric: tabular-nums;
+}
+.deck-status-ok {
+    color: #1a7f37;
+    font-weight: 600;
+}
+.deck-status-wait {
+    color: #9a6700;
+    font-weight: 600;
+}
+.deck-status-err {
+    color: #cf222e;
+    font-weight: 600;
+}
+.deck-scene-active {
+    font-weight: 700;
+}
+.deck-rec-active {
+    background-image: none;
+    background-color: #d93025;
+    color: #ffffff;
+    font-weight: 700;
+}
+.deck-rec-active:hover {
+    background-color: #b91c1c;
+}
+.deck-rec-paused {
+    background-image: none;
+    background-color: #d97706;
+    color: #ffffff;
+    font-weight: 700;
+}
+.deck-rec-paused:hover {
+    background-color: #b45309;
+}
+.deck-mic-muted {
+    background-image: none;
+    background-color: #dc2626;
+    color: #ffffff;
+    font-weight: 700;
+}
+.deck-mic-muted:hover {
+    background-color: #b91c1c;
+}
+.deck-cam-off {
+    background-image: none;
+    background-color: #dc2626;
+    color: #ffffff;
+    font-weight: 700;
+}
+.deck-cam-off:hover {
+    background-color: #b91c1c;
+}
+.deck-light-on {
+    background-image: none;
+    background-color: #d97706;
+    color: #ffffff;
+    font-weight: 700;
+}
+.deck-light-on:hover {
+    background-color: #b45309;
+}
+.deck-toggle-on {
+    background-image: none;
+    background-color: #2563eb;
+    color: #ffffff;
+    font-weight: 600;
+}
+.deck-toggle-on:hover {
+    background-color: #1d4ed8;
+}
+.deck-focus-locked {
+    background-image: none;
+    background-color: #4f46e5;
+    color: #ffffff;
+    font-weight: 600;
+}
+.deck-focus-locked:hover {
+    background-color: #4338ca;
+}
+.deck-section-label {
+    font-size: 9.5px;
+    font-weight: 700;
+    opacity: 0.72;
+}
+.deck-status-bar {
+    font-size: 10.5px;
+}
+.deck-banner {
+    padding: 4px 6px;
+    border-radius: 5px;
+    font-size: 10.5px;
+    background-color: alpha(#d97706, 0.14);
+}
+"""
+
+
+def _install_deck_css() -> None:
+    """Registra una sola vez los estilos compactos de la botonera."""
+    global _DECK_CSS_INSTALLED
+    if _DECK_CSS_INSTALLED:
+        return
+    display = Gdk.Display.get_default()
+    if display is None:
+        return
+    provider = Gtk.CssProvider()
+    provider.load_from_string(_DECK_CSS)
+    Gtk.StyleContext.add_provider_for_display(
+        display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+    _DECK_CSS_INSTALLED = True
+
+
+def _set_css_class(widget: Gtk.Widget, cls: str, enabled: bool) -> None:
+    if enabled:
+        widget.add_css_class(cls)
+    else:
+        widget.remove_css_class(cls)
+
+
+class StudioDeckWindow(Gtk.Window):
+    """Ventana compacta auxiliar tipo botonera («Studio Control — Botonera»)."""
+
+    def __init__(self, main_win: "StudioControlWindow") -> None:
+        super().__init__(
+            application=main_win.get_application(),
+            title="Studio Control — Botonera",
+        )
+        _install_deck_css()
+        self._main = main_win
+        self._scene_buttons: dict[str, Gtk.Button] = {}
+        self._scene_icons: dict[str, SceneIconArea] = {}
+        self._rendered_scenes: tuple[str, ...] = ()
+        self._last_obs_scene: str = ""
+        self._allow_quit_on_close = True
+
+        self.set_default_size(265, 195)
+        self.set_resizable(True)
+
+        header = Gtk.HeaderBar()
+        header.add_css_class("deck-header")
+        header.set_show_title_buttons(True)
+
+        self.conn_label = Gtk.Label(label="●", xalign=0.0)
+        self.conn_label.add_css_class("deck-conn-dot")
+        self.conn_label.add_css_class("deck-status-wait")
+        self.conn_label.set_tooltip_text("Esperando a OBS...")
+        header.pack_start(self.conn_label)
+
+        title_lbl = Gtk.Label(label="Botonera")
+        title_lbl.add_css_class("deck-header-title")
+        header.set_title_widget(title_lbl)
+
+        btn_settings = Gtk.Button()
+        btn_settings.add_css_class("deck-header-btn")
+        ic_settings = Gtk.Image.new_from_icon_name("preferences-system-symbolic")
+        ic_settings.set_pixel_size(14)
+        btn_settings.set_child(ic_settings)
+        btn_settings.set_tooltip_text("Volver a la ventana completa de Studio Control")
+        btn_settings.connect("clicked", self._on_settings_clicked)
+        header.pack_end(btn_settings)
+
+        self.set_titlebar(header)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        root.set_margin_top(6)
+        root.set_margin_bottom(6)
+        root.set_margin_start(7)
+        root.set_margin_end(7)
+        self.set_child(root)
+
+        # Aviso de configuración / autenticación
+        self.banner_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.banner_box.add_css_class("deck-banner")
+        self.banner_label = Gtk.Label(xalign=0.0, wrap=True)
+        self.banner_label.set_max_width_chars(28)
+        self.banner_label.set_hexpand(True)
+        btn_retry = Gtk.Button(label="Reintentar")
+        btn_retry.add_css_class("deck-header-btn")
+        btn_retry.connect("clicked", lambda _b: self._main._obs_client.reload_config())
+        self.banner_box.append(self.banner_label)
+        self.banner_box.append(btn_retry)
+        self.banner_box.set_visible(False)
+        root.append(self.banner_box)
+
+        # Escenas OBS
+        lbl_scenes = Gtk.Label(label="ESCENAS OBS", xalign=0.0)
+        lbl_scenes.add_css_class("deck-section-label")
+        root.append(lbl_scenes)
+
+        self.scenes_empty_label = Gtk.Label(label="Esperando a OBS...", xalign=0.0)
+        self.scenes_empty_label.add_css_class("dim-label")
+        self.scenes_empty_label.add_css_class("deck-status-bar")
+        root.append(self.scenes_empty_label)
+
+        self.scenes_grid = Gtk.Grid(column_spacing=4, row_spacing=4)
+        self.scenes_grid.set_column_homogeneous(True)
+        self.scenes_grid.set_visible(False)
+        root.append(self.scenes_grid)
+
+        # Fila de salida OBS (1 fila de 4: REC, pausa, corte, VCam)
+        lbl_rec = Gtk.Label(label="SALIDA OBS", xalign=0.0)
+        lbl_rec.add_css_class("deck-section-label")
+        root.append(lbl_rec)
+
+        rec_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+
+        self.btn_rec = Gtk.Button()
+        self.btn_rec.add_css_class("deck-btn")
+        self.btn_rec.set_hexpand(True)
+        self.btn_rec.set_size_request(84, -1)
+        rec_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        rec_box.set_halign(Gtk.Align.CENTER)
+        self._rec_icon = Gtk.Image.new_from_icon_name("media-record-symbolic")
+        self._rec_icon.set_pixel_size(13)
+        self._rec_label = Gtk.Label(label="REC")
+        self._rec_label.add_css_class("deck-rec-label")
+        rec_box.append(self._rec_icon)
+        rec_box.append(self._rec_label)
+        self.btn_rec.set_child(rec_box)
+        self.btn_rec.set_tooltip_text("Iniciar o detener grabación en OBS")
+        self.btn_rec.connect("clicked", lambda _b: self._main._obs_client.toggle_record())
+
+        self.btn_pause = Gtk.Button()
+        self.btn_pause.add_css_class("deck-btn")
+        self.btn_pause.add_css_class("deck-icon-btn")
+        self.btn_pause.set_size_request(30, -1)
+        self._pause_icon = Gtk.Image.new_from_icon_name("media-playback-pause-symbolic")
+        self._pause_icon.set_pixel_size(14)
+        self.btn_pause.set_child(self._pause_icon)
+        self.btn_pause.set_tooltip_text("Pausar / Reanudar grabación")
+        self.btn_pause.connect("clicked", lambda _b: self._main._obs_client.toggle_record_pause())
+
+        self.btn_cut = Gtk.Button()
+        self.btn_cut.add_css_class("deck-btn")
+        self.btn_cut.add_css_class("deck-icon-btn")
+        self.btn_cut.set_size_request(30, -1)
+        ic_cut = Gtk.Image.new_from_icon_name("edit-cut-symbolic")
+        ic_cut.set_pixel_size(14)
+        self.btn_cut.set_child(ic_cut)
+        self.btn_cut.set_tooltip_text("Marcar corte en archivo .txt")
+        self.btn_cut.connect("clicked", lambda _b: self._main._obs_client.mark_cut())
+
+        self.btn_vcam = Gtk.Button(label="VCam")
+        self.btn_vcam.add_css_class("deck-btn")
+        self.btn_vcam.add_css_class("deck-vcam-btn")
+        self.btn_vcam.set_size_request(46, -1)
+        self.btn_vcam.set_tooltip_text("Cámara virtual OBS: OFF")
+        self.btn_vcam.connect("clicked", lambda _b: self._main._obs_client.toggle_virtual_cam())
+
+        rec_row.append(self.btn_rec)
+        rec_row.append(self.btn_pause)
+        rec_row.append(self.btn_cut)
+        rec_row.append(self.btn_vcam)
+        root.append(rec_row)
+
+        # Fila de estudio (5 iconos alineados con las 5 escenas)
+        lbl_studio = Gtk.Label(label="ESTUDIO", xalign=0.0)
+        lbl_studio.add_css_class("deck-section-label")
+        root.append(lbl_studio)
+
+        studio_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        studio_row.set_homogeneous(True)
+
+        self.btn_mic = Gtk.Button()
+        self.btn_mic.add_css_class("deck-btn")
+        self.btn_mic.add_css_class("deck-icon-btn")
+        self._mic_icon = Gtk.Image.new_from_icon_name("audio-input-microphone-symbolic")
+        self._mic_icon.set_pixel_size(14)
+        self.btn_mic.set_child(self._mic_icon)
+        self.btn_mic.set_tooltip_text("Micrófono: ON")
+        self.btn_mic.connect("clicked", lambda _b: self._main.toggle_mic_mute())
+
+        self.btn_cam = Gtk.Button()
+        self.btn_cam.add_css_class("deck-btn")
+        self.btn_cam.add_css_class("deck-icon-btn")
+        self._cam_icon = Gtk.Image.new_from_icon_name("camera-video-symbolic")
+        self._cam_icon.set_pixel_size(14)
+        self.btn_cam.set_child(self._cam_icon)
+        self.btn_cam.set_tooltip_text("Cámara OBSBOT: ON (activa)")
+        self.btn_cam.connect("clicked", lambda _b: self._main.toggle_camera_power())
+
+        self.btn_light = Gtk.Button()
+        self.btn_light.add_css_class("deck-btn")
+        self.btn_light.add_css_class("deck-icon-btn")
+        ic_light = Gtk.Image.new_from_icon_name("weather-clear-symbolic")
+        ic_light.set_pixel_size(14)
+        self.btn_light.set_child(ic_light)
+        self.btn_light.set_tooltip_text("Luz Neewer: OFF")
+        self.btn_light.connect("clicked", lambda _b: self._main.toggle_neewer_power())
+
+        self.btn_previews = Gtk.Button()
+        self.btn_previews.add_css_class("deck-btn")
+        self.btn_previews.add_css_class("deck-icon-btn")
+        ic_previews = Gtk.Image.new_from_icon_name("view-preview-symbolic")
+        ic_previews.set_pixel_size(14)
+        self.btn_previews.set_child(ic_previews)
+        self.btn_previews.set_tooltip_text("Miniaturas del panel: comprobando...")
+        self.btn_previews.connect("clicked", lambda _b: self._main.toggle_panel_previews())
+
+        self.btn_prompter = Gtk.Button()
+        self.btn_prompter.add_css_class("deck-btn")
+        self.btn_prompter.add_css_class("deck-icon-btn")
+        ic_prompter = Gtk.Image.new_from_icon_name("document-edit-symbolic")
+        ic_prompter.set_pixel_size(14)
+        self.btn_prompter.set_child(ic_prompter)
+        self.btn_prompter.set_tooltip_text("Guion / Prompter: cerrado")
+        self.btn_prompter.connect("clicked", lambda _b: self._main.toggle_prompter_window())
+
+        studio_row.append(self.btn_mic)
+        studio_row.append(self.btn_cam)
+        studio_row.append(self.btn_light)
+        studio_row.append(self.btn_previews)
+        studio_row.append(self.btn_prompter)
+        root.append(studio_row)
+
+        # Bloque de cámara (2x3)
+        lbl_cam = Gtk.Label(label="CÁMARA", xalign=0.0)
+        lbl_cam.add_css_class("deck-section-label")
+        root.append(lbl_cam)
+
+        cam_grid = Gtk.Grid(column_spacing=4, row_spacing=4)
+        cam_grid.set_column_homogeneous(True)
+        for col, pid in enumerate(("1", "2", "3")):
+            btn = Gtk.Button(label=f"P{pid}")
+            btn.add_css_class("deck-btn")
+            btn.set_tooltip_text(f"Ir al preset de cámara P{pid}")
+            btn.connect("clicked", lambda _b, p=pid: self._main.load_ptz_preset(p))
+            cam_grid.attach(btn, col, 0, 1, 1)
+
+        btn_center = Gtk.Button()
+        btn_center.add_css_class("deck-btn")
+        btn_center.add_css_class("deck-icon-btn")
+        ic_center = Gtk.Image.new_from_icon_name("view-restore-symbolic")
+        ic_center.set_pixel_size(14)
+        btn_center.set_child(ic_center)
+        btn_center.set_tooltip_text("Centrar cámara")
+        btn_center.connect("clicked", lambda _b: self._main.center_gimbal())
+        cam_grid.attach(btn_center, 0, 1, 1, 1)
+
+        self.btn_ai = Gtk.Button(label="IA")
+        self.btn_ai.add_css_class("deck-btn")
+        self.btn_ai.set_tooltip_text("Seguimiento IA: OFF")
+        self.btn_ai.connect("clicked", lambda _b: self._main.toggle_ai_tracking())
+        cam_grid.attach(self.btn_ai, 1, 1, 1, 1)
+
+        self.btn_af = Gtk.Button(label="AF")
+        self.btn_af.add_css_class("deck-btn")
+        self.btn_af.set_tooltip_text("Autoenfoque: Auto")
+        self.btn_af.connect("clicked", lambda _b: self._main.toggle_autofocus())
+        cam_grid.attach(self.btn_af, 2, 1, 1, 1)
+        root.append(cam_grid)
+
+        self.status_label = Gtk.Label(label="Listo.", xalign=0.0, wrap=False)
+        self.status_label.set_single_line_mode(True)
+        self.status_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.status_label.set_hexpand(True)
+        self.status_label.set_tooltip_text("Listo.")
+        self.status_label.add_css_class("dim-label")
+        self.status_label.add_css_class("deck-status-bar")
+        root.append(self.status_label)
+
+        self.connect("close-request", self._on_close_request)
+
+    def _on_settings_clicked(self, _btn: Gtk.Button) -> None:
+        self.set_visible(False)
+        self._main.present()
+
+    def _on_close_request(self, _win: Gtk.Window) -> bool:
+        if self._allow_quit_on_close:
+            self._main.shutdown_resources()
+            self._main.destroy_prompter_window()
+            app = self.get_application()
+            if app is not None:
+                app.quit()
+        return False
+
+    def close_without_quit(self) -> None:
+        self._allow_quit_on_close = False
+        self.destroy()
+
+    def set_status(self, msg: str) -> None:
+        self.status_label.set_text(msg)
+        self.status_label.set_tooltip_text(msg)
+
+    def _clear_scenes_grid(self) -> None:
+        child = self.scenes_grid.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.scenes_grid.remove(child)
+            child = nxt
+        self._scene_buttons.clear()
+        self._scene_icons.clear()
+
+    def update_obs_state(self, state: obsws.ObsState) -> None:
+        conn = state.connection_state
+        connected = conn == "connected"
+
+        _set_css_class(self.conn_label, "deck-status-ok", connected)
+        _set_css_class(self.conn_label, "deck-status-wait", conn == "waiting")
+        _set_css_class(
+            self.conn_label,
+            "deck-status-err",
+            conn in {"unconfigured", "auth_error", "missing_dep"},
+        )
+
+        if connected:
+            self.conn_label.set_text("●")
+            self.conn_label.set_tooltip_text("OBS conectado")
+            self.banner_box.set_visible(False)
+        elif conn == "unconfigured":
+            self.conn_label.set_text("● Config")
+            self.conn_label.set_tooltip_text(f"OBS sin configurar: {state.config_path}")
+            self.banner_label.set_text(
+                f"OBS WebSocket sin configurar: {state.config_path}"
+            )
+            self.banner_box.set_visible(True)
+        elif conn == "auth_error":
+            self.conn_label.set_text("● Auth")
+            self.conn_label.set_tooltip_text(f"Contraseña rechazada por OBS ({state.config_path})")
+            self.banner_label.set_text(
+                f"Contraseña rechazada. Revisa {state.config_path}"
+            )
+            self.banner_box.set_visible(True)
+        elif conn == "missing_dep":
+            self.conn_label.set_text("● Dep")
+            self.conn_label.set_tooltip_text("Falta python-websockets en el sistema")
+            self.banner_label.set_text("Falta python-websockets.")
+            self.banner_box.set_visible(True)
+        else:
+            self.conn_label.set_text("●")
+            self.conn_label.set_tooltip_text(state.status_detail or "Esperando a OBS...")
+            self.banner_box.set_visible(False)
+
+        # Escenas dinámicas (1 fila hasta 5 escenas, 2 filas equilibradas si hay más)
+        if state.scenes != self._rendered_scenes:
+            self._clear_scenes_grid()
+            self._rendered_scenes = state.scenes
+            cols = compute_scene_grid_columns(len(state.scenes))
+            for idx, scene_name in enumerate(state.scenes):
+                btn = Gtk.Button()
+                btn.add_css_class("deck-btn")
+                btn.add_css_class("deck-scene-btn")
+                btn.set_hexpand(True)
+                icon = SceneIconArea(classify_scene_icon(scene_name), size=18)
+                btn.set_child(icon)
+                btn.set_tooltip_text(scene_name)
+                btn.connect(
+                    "clicked",
+                    lambda _b, name=scene_name: self._main._obs_client.set_current_scene(name),
+                )
+                row, col = divmod(idx, cols)
+                self.scenes_grid.attach(btn, col, row, 1, 1)
+                self._scene_buttons[scene_name] = btn
+                self._scene_icons[scene_name] = icon
+
+        has_scenes = connected and bool(state.scenes)
+        self.scenes_grid.set_visible(has_scenes)
+        self.scenes_empty_label.set_visible(not has_scenes)
+        if not has_scenes:
+            if connected:
+                self.scenes_empty_label.set_text("Sin escenas visibles")
+            elif conn == "unconfigured":
+                self.scenes_empty_label.set_text("OBS sin configurar")
+            else:
+                self.scenes_empty_label.set_text("Esperando a OBS...")
+
+        for scene_name, btn in self._scene_buttons.items():
+            active = scene_name == state.current_scene
+            _set_css_class(btn, "suggested-action", active)
+            _set_css_class(btn, "deck-scene-active", active)
+            icon = self._scene_icons.get(scene_name)
+            if icon is not None:
+                icon.queue_draw()
+
+        if connected and state.current_scene:
+            if state.current_scene != self._last_obs_scene:
+                self._last_obs_scene = state.current_scene
+                self.set_status(f"Escena: {state.current_scene}")
+        else:
+            self._last_obs_scene = ""
+
+        # Botones dependientes de OBS
+        self.btn_rec.set_sensitive(connected)
+        self.btn_pause.set_sensitive(connected and state.recording)
+        self.btn_cut.set_sensitive(connected and state.recording)
+        self.btn_vcam.set_sensitive(connected)
+
+        self.update_record_timer(state)
+
+        self.btn_vcam.set_tooltip_text(
+            "Cámara virtual OBS: ON" if (connected and state.virtualcam_active) else "Cámara virtual OBS: OFF"
+        )
+        _set_css_class(self.btn_vcam, "deck-toggle-on", connected and state.virtualcam_active)
+
+    def update_record_timer(self, state: obsws.ObsState) -> None:
+        if state.recording:
+            elapsed = obsws.format_duration_mmss(state.current_record_ms())
+            if state.record_paused:
+                self._rec_icon.set_from_icon_name("media-playback-pause-symbolic")
+                self._rec_label.set_text(elapsed)
+                self.btn_rec.set_tooltip_text(f"Grabación en pausa ({elapsed}) — pulsa para detener")
+                _set_css_class(self.btn_rec, "deck-rec-active", False)
+                _set_css_class(self.btn_rec, "deck-rec-paused", True)
+                self._pause_icon.set_from_icon_name("media-playback-start-symbolic")
+                self.btn_pause.set_tooltip_text("Reanudar grabación")
+            else:
+                self._rec_icon.set_from_icon_name("media-record-symbolic")
+                self._rec_label.set_text(elapsed)
+                self.btn_rec.set_tooltip_text(f"Grabando ({elapsed}) — pulsa para detener")
+                _set_css_class(self.btn_rec, "deck-rec-active", True)
+                _set_css_class(self.btn_rec, "deck-rec-paused", False)
+                self._pause_icon.set_from_icon_name("media-playback-pause-symbolic")
+                self.btn_pause.set_tooltip_text("Pausar grabación")
+        else:
+            self._rec_icon.set_from_icon_name("media-record-symbolic")
+            self._rec_label.set_text("REC")
+            self.btn_rec.set_tooltip_text("Iniciar grabación en OBS")
+            _set_css_class(self.btn_rec, "deck-rec-active", False)
+            _set_css_class(self.btn_rec, "deck-rec-paused", False)
+            self._pause_icon.set_from_icon_name("media-playback-pause-symbolic")
+            self.btn_pause.set_tooltip_text("Pausar / Reanudar grabación")
+
+    def update_studio_controls(
+        self,
+        mic_active: bool,
+        light_on: bool,
+        ai_on: bool,
+        autofocus_on: bool,
+        panel_previews_on: bool | None = None,
+        prompter_visible: bool = False,
+        cam_active: bool = True,
+    ) -> None:
+        self._mic_icon.set_from_icon_name(
+            "audio-input-microphone-symbolic"
+            if mic_active
+            else "microphone-sensitivity-muted-symbolic"
+        )
+        self.btn_mic.set_tooltip_text("Micrófono: ON" if mic_active else "Micrófono: MUDO")
+        _set_css_class(self.btn_mic, "deck-mic-muted", not mic_active)
+
+        cam_icon_name, cam_tooltip, cam_off = camera_deck_visual_state(cam_active)
+        self._cam_icon.set_from_icon_name(cam_icon_name)
+        self.btn_cam.set_tooltip_text(cam_tooltip)
+        _set_css_class(self.btn_cam, "deck-cam-off", cam_off)
+
+        self.btn_light.set_tooltip_text("Luz Neewer: ON" if light_on else "Luz Neewer: OFF")
+        _set_css_class(self.btn_light, "deck-light-on", light_on)
+
+        if panel_previews_on is None:
+            self.btn_previews.set_tooltip_text("Miniaturas del panel: no disponible")
+            _set_css_class(self.btn_previews, "deck-toggle-on", False)
+        elif panel_previews_on:
+            self.btn_previews.set_tooltip_text("Miniaturas del panel: ON (pulsa para ocultar)")
+            _set_css_class(self.btn_previews, "deck-toggle-on", False)
+        else:
+            self.btn_previews.set_tooltip_text("Miniaturas del panel: OFF (ocultas)")
+            _set_css_class(self.btn_previews, "deck-toggle-on", True)
+
+        self.btn_prompter.set_tooltip_text(
+            "Guion / Prompter: abierto (pulsa para ocultar)"
+            if prompter_visible
+            else "Guion / Prompter: cerrado (pulsa para abrir)"
+        )
+        _set_css_class(self.btn_prompter, "deck-toggle-on", prompter_visible)
+
+        self.btn_ai.set_tooltip_text(
+            "Seguimiento IA: ON" if ai_on else "Seguimiento IA: OFF"
+        )
+        _set_css_class(self.btn_ai, "deck-toggle-on", ai_on)
+
+        self.btn_af.set_tooltip_text(
+            "Autoenfoque: Auto" if autofocus_on else "Autoenfoque: Fijo (bloqueado)"
+        )
+        _set_css_class(self.btn_af, "deck-focus-locked", not autofocus_on)
+
+
 class StudioControlWindow(Gtk.ApplicationWindow):
     """Ventana principal de Studio Control."""
 
@@ -558,6 +1816,7 @@ class StudioControlWindow(Gtk.ApplicationWindow):
         self._neewer_debounce_id: int | None = None
         self._obsbot_debounce_id: int | None = None
         self._mic_debounce_id: int | None = None
+        self._record_timer_id: int | None = None
 
         self._obsbot_pending: dict[str, str] | None = None
         self._obsbot_worker_active = False
@@ -565,16 +1824,37 @@ class StudioControlWindow(Gtk.ApplicationWindow):
         self._updating_neewer = False
         self._updating_obsbot = False
         self._updating_mic = False
+        self._joystick_active = False
+        self._shutdown_done = False
 
         self._neewer_state = nw.load_state()
         self._obsbot_conf = parse_obsbot_conf()
         self._ptz_presets = load_ptz_presets()
+        unsafe_presets = find_unsafe_ptz_presets(self._ptz_presets)
         self._mic_sources: list[tuple[str, str]] = []
         self._primary_mic = ""
         self._ee_presets: list[str] = []
 
         live_zoom = v4l2_get_ctrl(V4L2_CID_ZOOM_ABSOLUTE)
         self._last_zoom_step = max(0, min(12, live_zoom if live_zoom is not None else 0))
+        live_cam_awake = obsbot_is_awake()
+        self._camera_active = True if live_cam_awake is None else live_cam_awake
+        live_af = v4l2_get_autofocus()
+        self._autofocus_enabled = True if live_af is None else live_af
+
+        self._deck_window: StudioDeckWindow | None = None
+        self._prompter_window: prompter.StudioPrompterWindow | None = None
+        self._panel_previews_on: bool | None = None
+        self._previews_lock = threading.Lock()
+        self._obs_state = obsws.ObsState(
+            connection_state="waiting",
+            status_detail="Esperando a OBS...",
+            config_path=str(obsws.obs_config_path()),
+        )
+        self._obs_client = obsws.ObsWebSocketClient(
+            on_state_changed=self._on_obs_state_from_bg,
+            on_feedback=self._set_status,
+        )
 
         stack = Gtk.Stack()
         stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
@@ -586,6 +1866,16 @@ class StudioControlWindow(Gtk.ApplicationWindow):
 
         header = Gtk.HeaderBar()
         header.set_title_widget(switcher)
+        self.btn_prompter_main = Gtk.Button(label="Guion")
+        self.btn_prompter_main.set_tooltip_text(
+            "Abrir u ocultar la ventana Studio Control — Guion"
+        )
+        self.btn_prompter_main.connect("clicked", lambda _b: self.toggle_prompter_window())
+        header.pack_start(self.btn_prompter_main)
+        btn_deck = Gtk.Button(label="Botonera")
+        btn_deck.set_tooltip_text("Abrir la ventana compacta Studio Control — Botonera")
+        btn_deck.connect("clicked", lambda _b: self._open_deck())
+        header.pack_end(btn_deck)
         self.set_titlebar(header)
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -603,19 +1893,220 @@ class StudioControlWindow(Gtk.ApplicationWindow):
         root.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
         root.append(self._build_bottom_bar())
 
-        self.status_label = Gtk.Label(label="Listo.", xalign=0.0, wrap=True)
+        initial_status = (
+            f"Aviso: presets en zona de reposo rechazados ({', '.join('P' + p for p in unsafe_presets)}). "
+            "Vuelve a guardarlos con la cámara activa."
+            if unsafe_presets
+            else "Listo."
+        )
+        self.status_label = Gtk.Label(label=initial_status, xalign=0.0, wrap=True)
         self.status_label.add_css_class("dim-label")
         root.append(self.status_label)
 
         self.connect("close-request", self._on_close_request)
         self._refresh_mic_state_async()
+        self._refresh_panel_previews_async()
+        self._obs_client.start()
 
     def _set_status(self, msg: str) -> None:
-        GLib.idle_add(self.status_label.set_text, msg)
+        def apply() -> None:
+            self.status_label.set_text(msg)
+            if self._deck_window is not None:
+                self._deck_window.set_status(msg)
+
+        GLib.idle_add(apply)
+
+    def _on_obs_state_from_bg(self, state: obsws.ObsState) -> None:
+        GLib.idle_add(self._apply_obs_state, state)
+
+    def _apply_obs_state(self, state: obsws.ObsState) -> None:
+        self._obs_state = state
+        if self._deck_window is not None:
+            self._deck_window.update_obs_state(state)
+        if self._prompter_window is not None:
+            self._prompter_window.on_obs_state_changed(state)
+        if state.recording and self._record_timer_id is None:
+            self._record_timer_id = GLib.timeout_add(500, self._tick_record_timer)
+        elif not state.recording and self._record_timer_id is not None:
+            GLib.source_remove(self._record_timer_id)
+            self._record_timer_id = None
+
+    def _tick_record_timer(self) -> bool:
+        if not self._obs_state.recording or self._shutdown_done:
+            self._record_timer_id = None
+            return False
+        if self._deck_window is not None:
+            self._deck_window.update_record_timer(self._obs_state)
+        return True
+
+    def _is_prompter_visible(self) -> bool:
+        return self._prompter_window is not None and self._prompter_window.get_visible()
+
+    def _on_prompter_visibility_changed(self, visible: bool) -> None:
+        _set_css_class(self.btn_prompter_main, "suggested-action", visible)
+        self._sync_deck_controls()
+
+    def toggle_prompter_window(self) -> None:
+        if self._prompter_window is None:
+            self._prompter_window = prompter.StudioPrompterWindow(
+                self.get_application(),
+                on_visibility_changed=self._on_prompter_visibility_changed,
+                on_status=self._set_status,
+            )
+        if self._prompter_window.get_visible():
+            self._prompter_window.pause_scroll()
+            self._prompter_window.save_now()
+            self._prompter_window.set_visible(False)
+            self._on_prompter_visibility_changed(False)
+        else:
+            self._prompter_window.on_obs_state_changed(self._obs_state)
+            self._prompter_window.present()
+            self._on_prompter_visibility_changed(True)
+
+    def destroy_prompter_window(self) -> None:
+        if self._prompter_window is not None:
+            win = self._prompter_window
+            self._prompter_window = None
+            win.destroy_cleanly()
+
+    def _refresh_panel_previews_async(self) -> None:
+        def worker() -> None:
+            with self._previews_lock:
+                state = run_plasma_previews("status")
+
+            def apply() -> None:
+                self._panel_previews_on = state
+                self._sync_deck_controls()
+
+            GLib.idle_add(apply)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def toggle_panel_previews(self) -> None:
+        def worker() -> None:
+            with self._previews_lock:
+                state = run_plasma_previews("toggle")
+
+            def apply() -> None:
+                self._panel_previews_on = state
+                self._sync_deck_controls()
+
+            GLib.idle_add(apply)
+            if state is True:
+                self._set_status("Miniaturas del panel: activadas (ON).")
+            elif state is False:
+                self._set_status("Miniaturas del panel: ocultas (OFF).")
+            else:
+                self._set_status("Miniaturas del panel: no disponible en esta sesión.")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_camera_power_async(self) -> None:
+        def worker() -> None:
+            with self._v4l2_lock:
+                awake = obsbot_is_awake()
+            if awake is None:
+                return
+
+            def apply() -> None:
+                self._camera_active = awake
+                self._updating_obsbot = True
+                try:
+                    self.obs_power_switch.set_active(awake)
+                finally:
+                    self._updating_obsbot = False
+                self._sync_deck_controls()
+
+            GLib.idle_add(apply)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _sync_deck_controls(self) -> None:
+        if self._deck_window is None:
+            return
+        self._deck_window.update_studio_controls(
+            mic_active=self.mic_active_switch.get_active(),
+            light_on=self.nw_power_switch.get_active(),
+            ai_on=self.obs_tracking_switch.get_active(),
+            autofocus_on=self._autofocus_enabled,
+            panel_previews_on=self._panel_previews_on,
+            prompter_visible=self._is_prompter_visible(),
+            cam_active=self.obs_power_switch.get_active(),
+        )
+
+    def _open_deck(self) -> None:
+        if self._deck_window is None:
+            self._deck_window = StudioDeckWindow(self)
+        self._deck_window.update_obs_state(self._obs_state)
+        self._sync_deck_controls()
+        self._refresh_panel_previews_async()
+        self._refresh_camera_power_async()
+        self._deck_window.set_status(self.status_label.get_text())
+        self.set_visible(False)
+        self._deck_window.present()
+
+    def is_deck_visible(self) -> bool:
+        return self._deck_window is not None and self._deck_window.get_visible()
+
+    def present_deck(self) -> None:
+        if self._deck_window is not None:
+            self._deck_window.present()
+
+    def shutdown_resources(self) -> None:
+        """Detiene temporizadores, velocidad PTZ activa, prompter y cliente OBS WebSocket (idempotente)."""
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
+        for attr in (
+            "_neewer_debounce_id",
+            "_obsbot_debounce_id",
+            "_mic_debounce_id",
+            "_record_timer_id",
+        ):
+            source_id = getattr(self, attr, None)
+            if source_id is not None:
+                GLib.source_remove(source_id)
+                setattr(self, attr, None)
+        if self._prompter_window is not None:
+            self._prompter_window.shutdown()
+        if self._joystick_active:
+            self._joystick_active = False
+            v4l2_set_ptz_speed(0, 0)
+        self._obs_client.stop(timeout=2.0)
 
     def _on_close_request(self, _win: Gtk.Window) -> bool:
-        v4l2_set_ptz_speed(0, 0)
+        self.shutdown_resources()
+        self.destroy_prompter_window()
+        if self._deck_window is not None:
+            deck = self._deck_window
+            self._deck_window = None
+            deck.close_without_quit()
         return False
+
+    def toggle_neewer_power(self) -> None:
+        self.nw_power_switch.set_active(not self.nw_power_switch.get_active())
+
+    def toggle_camera_power(self) -> None:
+        self.obs_power_switch.set_active(not self.obs_power_switch.get_active())
+
+    def toggle_mic_mute(self) -> None:
+        if not self._primary_mic:
+            self._set_status("No hay micrófono principal detectado.")
+            self._refresh_mic_state_async()
+            return
+        self.mic_active_switch.set_active(not self.mic_active_switch.get_active())
+
+    def toggle_ai_tracking(self) -> None:
+        self.obs_tracking_switch.set_active(not self.obs_tracking_switch.get_active())
+
+    def toggle_autofocus(self) -> None:
+        self.obs_autofocus_switch.set_active(not self.obs_autofocus_switch.get_active())
+
+    def load_ptz_preset(self, pid: str) -> None:
+        self._on_ptz_preset_load(None, pid)
+
+    def center_gimbal(self) -> None:
+        self._on_center_gimbal_clicked(None)
 
     # ------------------------------------------------------------------
     # Pestaña 1: Luz Neewer PL81 Pro
@@ -685,6 +2176,7 @@ class StudioControlWindow(Gtk.ApplicationWindow):
         return on, brightness, kelvin
 
     def _on_neewer_power_toggled(self, _sw: Gtk.Switch, _pspec: object) -> None:
+        self._sync_deck_controls()
         if self._updating_neewer:
             return
         if self._neewer_debounce_id is not None:
@@ -721,6 +2213,7 @@ class StudioControlWindow(Gtk.ApplicationWindow):
             self.nw_temp_label.set_text(f"{prof['temperature']} K")
         finally:
             self._updating_neewer = False
+        self._sync_deck_controls()
         self._dispatch_neewer(True, prof["brightness"], prof["temperature"])
 
     def _dispatch_neewer(self, on: bool, brightness: int, kelvin: int) -> None:
@@ -757,6 +2250,20 @@ class StudioControlWindow(Gtk.ApplicationWindow):
         scroll.set_child(box)
 
         conf = self._obsbot_conf
+
+        box.append(make_section_title("Estado de la cámara (OBSBOT Tiny SE)"))
+
+        row_cam_pwr, self.obs_power_switch = make_switch_row(
+            "Cámara activa",
+            self._camera_active,
+            self._on_obsbot_power_toggled,
+        )
+        self.obs_power_switch.set_tooltip_text(
+            "Al desactivar, la cámara entra en modo reposo/privacidad "
+            "(gimbal hacia abajo, LED apagado y vídeo en negro)."
+        )
+        box.append(row_cam_pwr)
+        box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
 
         box.append(make_section_title("Gimbal y Zoom (instantáneo, sin lag)"))
 
@@ -880,6 +2387,17 @@ class StudioControlWindow(Gtk.ApplicationWindow):
         )
         box.append(r_hdr)
 
+        r_af, self.obs_autofocus_switch = make_switch_row(
+            "Autoenfoque",
+            self._autofocus_enabled,
+            self._on_obsbot_autofocus_toggled,
+        )
+        self.obs_autofocus_switch.set_tooltip_text(
+            "Activa el autoenfoque continuo (V4L2_CID_FOCUS_AUTO). "
+            "Al desactivar, fija el enfoque actual sin mover la lente."
+        )
+        box.append(r_af)
+
         r_ff, self.obs_face_focus_switch = make_switch_row(
             "Enfoque facial",
             _bool_from_obsbot(conf.get("face_focus"), True),
@@ -907,7 +2425,96 @@ class StudioControlWindow(Gtk.ApplicationWindow):
 
         return scroll
 
+    def _confirm_dialog(
+        self,
+        title: str,
+        detail: str,
+        confirm_label: str,
+        on_confirm: Callable[[], None],
+    ) -> None:
+        """Muestra un Gtk.AlertDialog modal con Cancelar como botón predeterminado."""
+        dialog = Gtk.AlertDialog()
+        dialog.set_message(title)
+        dialog.set_detail(detail)
+        dialog.set_buttons(["Cancelar", confirm_label])
+        dialog.set_cancel_button(0)
+        dialog.set_default_button(0)
+
+        def on_chosen(dlg: Gtk.AlertDialog, result: object) -> None:
+            try:
+                idx = dlg.choose_finish(result)
+            except GLib.Error:
+                return
+            if idx == 1:
+                on_confirm()
+
+        parent = self._deck_window if self.is_deck_visible() else self
+        dialog.choose(parent, None, on_chosen)
+
+    def _apply_obsbot_power(self, active: bool) -> None:
+        def revert_switch() -> None:
+            self._camera_active = not active
+            self._updating_obsbot = True
+            try:
+                self.obs_power_switch.set_active(not active)
+            finally:
+                self._updating_obsbot = False
+            self._sync_deck_controls()
+
+        def worker() -> None:
+            with self._v4l2_lock:
+                ok = obsbot_set_power(active)
+            if ok:
+                self._camera_active = active
+                GLib.idle_add(self._sync_deck_controls)
+                self._set_status(
+                    "OBSBOT: cámara activa."
+                    if active
+                    else "OBSBOT: cámara en reposo (privacidad)."
+                )
+            else:
+                self._set_status("No se pudo cambiar el estado de la cámara OBSBOT (¿conectada?).")
+                GLib.idle_add(revert_switch)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_obsbot_power_toggled(self, _sw: Gtk.Switch, _pspec: object) -> None:
+        if self._updating_obsbot:
+            return
+        active = self.obs_power_switch.get_active()
+        if needs_camera_sleep_confirmation(active, is_obs_running()):
+            # Revert immediately so UI stays truthful unless user confirms
+            self._camera_active = True
+            self._updating_obsbot = True
+            try:
+                self.obs_power_switch.set_active(True)
+            finally:
+                self._updating_obsbot = False
+            self._sync_deck_controls()
+
+            def confirm_sleep() -> None:
+                self._camera_active = False
+                self._updating_obsbot = True
+                try:
+                    self.obs_power_switch.set_active(False)
+                finally:
+                    self._updating_obsbot = False
+                self._sync_deck_controls()
+                self._apply_obsbot_power(False)
+
+            self._confirm_dialog(
+                "OBS Studio está abierto",
+                "Poner la OBSBOT Tiny SE en reposo cortará el vídeo en OBS.",
+                "Poner en reposo igualmente",
+                confirm_sleep,
+            )
+            return
+        self._camera_active = active
+        self._sync_deck_controls()
+        self._apply_obsbot_power(active)
+
     def _on_joystick_move(self, nx: float, ny: float) -> None:
+        self._joystick_active = True
         sign_x = -1 if self.invert_x_check.get_active() else 1
         pan_speed = int(round(nx * 45 * sign_x))
         tilt_speed = int(round(-ny * 45))
@@ -920,6 +2527,11 @@ class StudioControlWindow(Gtk.ApplicationWindow):
         self._set_status(f"Joystick gimbal: Pan {pan_speed:+d} · Tilt {tilt_speed:+d}")
 
     def _on_joystick_release(self) -> None:
+        was_active = self._joystick_active
+        self._joystick_active = False
+        if not was_active:
+            return
+
         def worker() -> None:
             with self._v4l2_lock:
                 v4l2_set_ptz_speed(0, 0)
@@ -952,7 +2564,44 @@ class StudioControlWindow(Gtk.ApplicationWindow):
             v4l2_set_zoom(0)
         self._set_status("Zoom restaurado a 1.00x.")
 
-    def _on_center_gimbal_clicked(self, _btn: Gtk.Button) -> None:
+    def _apply_obsbot_autofocus(self, enabled: bool) -> None:
+        def revert_switch() -> None:
+            self._updating_obsbot = True
+            try:
+                self.obs_autofocus_switch.set_active(self._autofocus_enabled)
+            finally:
+                self._updating_obsbot = False
+            self._sync_deck_controls()
+
+        def worker() -> None:
+            with self._v4l2_lock:
+                if obsbot_is_awake() is False:
+                    self._set_status(
+                        "OBSBOT en reposo: activa la cámara para cambiar el autoenfoque."
+                    )
+                    GLib.idle_add(revert_switch)
+                    return
+                ok = v4l2_set_autofocus(enabled)
+            if ok:
+                self._autofocus_enabled = enabled
+                GLib.idle_add(self._sync_deck_controls)
+                self._set_status(
+                    "OBSBOT: autoenfoque continuo activado."
+                    if enabled
+                    else "OBSBOT: enfoque fijado (autoenfoque bloqueado)."
+                )
+            else:
+                self._set_status("No se pudo cambiar el autoenfoque de la OBSBOT Tiny SE.")
+                GLib.idle_add(revert_switch)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_obsbot_autofocus_toggled(self, _sw: Gtk.Switch, _pspec: object) -> None:
+        if self._updating_obsbot:
+            return
+        self._apply_obsbot_autofocus(self.obs_autofocus_switch.get_active())
+
+    def _on_center_gimbal_clicked(self, _btn: Gtk.Button | None) -> None:
         with self._v4l2_lock:
             v4l2_center_gimbal()
         self._set_status("Cámara centrada (Pan 0, Tilt 0).")
@@ -971,20 +2620,66 @@ class StudioControlWindow(Gtk.ApplicationWindow):
         self._set_status("Cámara reiniciada: Zoom 1.00x y centrada.")
 
     def _on_ptz_preset_save(self, _btn: Gtk.Button, pid: str) -> None:
+        if not self.obs_power_switch.get_active():
+            self._set_status(f"No se puede guardar P{pid}: la cámara está en reposo (privacidad).")
+            return
         with self._v4l2_lock:
-            pan, tilt, zoom = v4l2_get_ptz()
+            if obsbot_is_awake() is False:
+                self._set_status(
+                    f"No se puede guardar P{pid}: la cámara está en reposo (privacidad)."
+                )
+                return
+            live = obsbot_get_live_ptz()
+        if live is None:
+            self._set_status(
+                f"No se pudo leer la posición real del gimbal para guardar P{pid}."
+            )
+            return
+        pan, tilt, zoom = live
+        if not is_safe_ptz_tilt(tilt):
+            self._set_status(
+                f"No se puede guardar P{pid}: inclinación ({tilt // PTZ_STEP}°) en zona de reposo/privacidad."
+            )
+            return
         self._ptz_presets[pid] = {"pan": pan, "tilt": tilt, "zoom": zoom}
         save_ptz_presets(self._ptz_presets)
-        self._set_status(f"Preset P{pid} guardado (Zoom {1.0 + zoom / 12.0:.2f}x).")
+        self._set_status(
+            f"Preset P{pid} guardado (Pan {pan // PTZ_STEP:+d}° · Tilt {tilt // PTZ_STEP:+d}° · Zoom {1.0 + zoom / 12.0:.2f}x)."
+        )
 
-    def _on_ptz_preset_load(self, _btn: Gtk.Button, pid: str) -> None:
+    def _on_ptz_preset_load(self, _btn: Gtk.Button | None, pid: str) -> None:
         preset = self._ptz_presets.get(pid)
-        if not preset:
+        if not isinstance(preset, dict) or not preset:
             self._set_status(f"Preset P{pid} sin guardar todavía (pulsa Guardar P{pid}).")
             return
-        pan = int(preset.get("pan", 0))
-        tilt = int(preset.get("tilt", 0))
-        zoom = max(0, min(12, int(preset.get("zoom", 0))))
+        try:
+            pan = int(preset.get("pan", 0))
+            tilt = int(preset["tilt"])
+            zoom = int(preset.get("zoom", 0))
+        except (KeyError, TypeError, ValueError):
+            self._set_status(f"Preset P{pid} rechazado: datos inválidos. Vuelve a guardarlo.")
+            return
+        if not is_safe_ptz_tilt(tilt):
+            self._set_status(
+                f"Preset P{pid} rechazado: inclinación ({tilt // PTZ_STEP}°) en zona de reposo/privacidad. Vuelve a guardarlo."
+            )
+            return
+        if not self.obs_power_switch.get_active():
+            self._set_status(f"Cámara en reposo: activa la cámara antes de ir a P{pid}.")
+            return
+
+        pan = max(PTZ_PAN_MIN, min(PTZ_PAN_MAX, int(round(pan / PTZ_STEP)) * PTZ_STEP))
+        tilt = max(PTZ_SAFE_TILT_MIN, min(PTZ_SAFE_TILT_MAX, int(round(tilt / PTZ_STEP)) * PTZ_STEP))
+        zoom = max(0, min(12, zoom))
+
+        with self._v4l2_lock:
+            if obsbot_is_awake() is False:
+                self._set_status(f"Cámara en reposo: activa la cámara antes de ir a P{pid}.")
+                return
+            v4l2_set_ptz_speed(0, 0)
+            v4l2_set_ctrl(V4L2_CID_PAN_ABSOLUTE, pan)
+            v4l2_set_ctrl(V4L2_CID_TILT_ABSOLUTE, tilt)
+            v4l2_set_zoom(zoom)
 
         self._updating_obsbot = True
         try:
@@ -994,12 +2689,9 @@ class StudioControlWindow(Gtk.ApplicationWindow):
         finally:
             self._updating_obsbot = False
 
-        with self._v4l2_lock:
-            v4l2_set_ptz_speed(0, 0)
-            v4l2_set_ctrl(V4L2_CID_PAN_ABSOLUTE, pan)
-            v4l2_set_ctrl(V4L2_CID_TILT_ABSOLUTE, tilt)
-            v4l2_set_zoom(zoom)
-        self._set_status(f"Preset P{pid} aplicado (Zoom {1.0 + zoom / 12.0:.2f}x).")
+        self._set_status(
+            f"Preset P{pid} aplicado (Pan {pan // PTZ_STEP:+d}° · Tilt {tilt // PTZ_STEP:+d}° · Zoom {1.0 + zoom / 12.0:.2f}x)."
+        )
 
     def _on_obsbot_tracking_toggled(self, _sw: Gtk.Switch, _pspec: object) -> None:
         if self._updating_obsbot:
@@ -1013,6 +2705,7 @@ class StudioControlWindow(Gtk.ApplicationWindow):
                 self.obs_ai_mode_dd.set_selected(0)
         finally:
             self._updating_obsbot = False
+        self._sync_deck_controls()
         self._schedule_obsbot_apply()
 
     def _on_obsbot_ai_mode_changed(self, _dd: Gtk.DropDown, _pspec: object) -> None:
@@ -1023,6 +2716,7 @@ class StudioControlWindow(Gtk.ApplicationWindow):
             self.obs_tracking_switch.set_active(self.obs_ai_mode_dd.get_selected() > 0)
         finally:
             self._updating_obsbot = False
+        self._sync_deck_controls()
         self._schedule_obsbot_apply()
 
     def _on_obsbot_control_changed(self, *_args: object) -> None:
@@ -1071,11 +2765,23 @@ class StudioControlWindow(Gtk.ApplicationWindow):
 
                 with self._obsbot_cli_lock:
                     try:
+                        awake = obsbot_is_awake()
+                        if awake is False:
+                            save_obsbot_conf(pending)
+                            self._set_status(
+                                "OBSBOT en reposo: ajustes guardados; activa la cámara para aplicarlos."
+                            )
+                            continue
                         with self._v4l2_lock:
-                            pan_abs, tilt_abs, zoom_abs = v4l2_get_ptz()
-                        pending["pan"] = f"{pan_abs / 468000.0:.6f}"
-                        pending["tilt"] = f"{tilt_abs / 324000.0:.6f}"
-                        pending["zoom"] = f"{1.0 + zoom_abs / 12.0:.3f}"
+                            live_ptz = obsbot_get_live_ptz()
+                            if live_ptz is not None and is_safe_ptz_tilt(live_ptz[1]):
+                                pan_abs, tilt_abs, zoom_abs = live_ptz
+                            else:
+                                pan_abs, tilt_abs, zoom_abs = v4l2_get_ptz()
+                        if is_safe_ptz_tilt(tilt_abs):
+                            pending["pan"] = f"{pan_abs / PTZ_PAN_MAX:.6f}"
+                            pending["tilt"] = f"{tilt_abs / PTZ_TILT_MAX:.6f}"
+                            pending["zoom"] = f"{1.0 + zoom_abs / 12.0:.3f}"
 
                         save_obsbot_conf(pending)
                         if not shutil.which("obsbot-cli"):
@@ -1089,6 +2795,10 @@ class StudioControlWindow(Gtk.ApplicationWindow):
                             check=False,
                         )
                         if res.returncode == 0:
+                            if not self._autofocus_enabled:
+                                with self._v4l2_lock:
+                                    if v4l2_get_autofocus() is True:
+                                        v4l2_set_autofocus(False)
                             self._set_status("OBSBOT Tiny SE: ajustes de IA/imagen aplicados.")
                         else:
                             err = (res.stderr or res.stdout).strip().splitlines()
@@ -1232,6 +2942,7 @@ class StudioControlWindow(Gtk.ApplicationWindow):
                         self.ee_preset_dd.set_selected(0)
                 finally:
                     self._updating_mic = False
+                self._sync_deck_controls()
 
             GLib.idle_add(apply_ui)
 
@@ -1263,6 +2974,7 @@ class StudioControlWindow(Gtk.ApplicationWindow):
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_mic_active_toggled(self, _sw: Gtk.Switch, _pspec: object) -> None:
+        self._sync_deck_controls()
         if self._updating_mic or not self._primary_mic:
             return
         active = self.mic_active_switch.get_active()
@@ -1382,7 +3094,7 @@ class StudioControlWindow(Gtk.ApplicationWindow):
         btn_end.connect("clicked", self._on_end_session)
 
         btn_obs = Gtk.Button(label="Abrir OBS Studio")
-        btn_obs.connect("clicked", lambda _b: self._launch_app(["obs"], "OBS Studio"))
+        btn_obs.connect("clicked", self._on_open_obs)
 
         bar.append(btn_studio)
         bar.append(btn_end)
@@ -1393,13 +3105,18 @@ class StudioControlWindow(Gtk.ApplicationWindow):
         _on, brightness, kelvin = self._neewer_values()
         target_mic = self._primary_mic
         self._updating_neewer = True
+        self._updating_obsbot = True
         self._updating_mic = True
         try:
             self.nw_power_switch.set_active(True)
+            self._camera_active = True
+            self.obs_power_switch.set_active(True)
             self.mic_active_switch.set_active(True)
         finally:
             self._updating_neewer = False
+            self._updating_obsbot = False
             self._updating_mic = False
+        self._sync_deck_controls()
 
         def worker() -> None:
             notes: list[str] = []
@@ -1409,6 +3126,11 @@ class StudioControlWindow(Gtk.ApplicationWindow):
                     notes.append(f"Neewer {brightness}%/{kelvin}K")
                 except OSError:
                     notes.append("Neewer sin conexión")
+            with self._v4l2_lock:
+                if obsbot_set_power(True):
+                    notes.append("Cámara activa")
+                else:
+                    notes.append("Cámara sin conexión")
             if target_mic:
                 with self._audio_lock:
                     subprocess.run(
@@ -1428,17 +3150,23 @@ class StudioControlWindow(Gtk.ApplicationWindow):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_end_session(self, _btn: Gtk.Button) -> None:
+    def _execute_end_session(self, sleep_camera: bool) -> None:
         _on, brightness, kelvin = self._neewer_values()
         target_mic = self._primary_mic
         self._updating_neewer = True
+        self._updating_obsbot = True
         self._updating_mic = True
         try:
             self.nw_power_switch.set_active(False)
+            if sleep_camera:
+                self._camera_active = False
+                self.obs_power_switch.set_active(False)
             self.mic_active_switch.set_active(False)
         finally:
             self._updating_neewer = False
+            self._updating_obsbot = False
             self._updating_mic = False
+        self._sync_deck_controls()
 
         def worker() -> None:
             notes: list[str] = []
@@ -1448,6 +3176,14 @@ class StudioControlWindow(Gtk.ApplicationWindow):
                     notes.append("Neewer apagado")
                 except OSError:
                     notes.append("Neewer sin conexión")
+            if sleep_camera:
+                with self._v4l2_lock:
+                    if obsbot_set_power(False):
+                        notes.append("Cámara en reposo")
+                    else:
+                        notes.append("Cámara sin conexión")
+            else:
+                notes.append("Cámara mantenida activa (OBS abierto)")
             if target_mic:
                 with self._audio_lock:
                     subprocess.run(
@@ -1459,6 +3195,46 @@ class StudioControlWindow(Gtk.ApplicationWindow):
                     )
                     notes.append("Micrófono silenciado")
             self._set_status("Fin de sesión: " + " · ".join(notes))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_end_session(self, _btn: Gtk.Button) -> None:
+        if is_obs_running():
+            self._confirm_dialog(
+                "OBS Studio está en ejecución",
+                "Dormir la cámara OBSBOT cortaría el flujo de vídeo activo en OBS.",
+                "Apagar luz y micro (mantener cámara activa)",
+                lambda: self._execute_end_session(sleep_camera=False),
+            )
+            return
+        self._execute_end_session(sleep_camera=True)
+
+    def _on_open_obs(self, _btn: Gtk.Button) -> None:
+        if is_obs_running():
+            self._set_status("OBS Studio ya está abierto.")
+            return
+
+        def worker() -> None:
+            if obsbot_is_awake() is False:
+                def set_cam_on() -> None:
+                    self._camera_active = True
+                    self._updating_obsbot = True
+                    try:
+                        self.obs_power_switch.set_active(True)
+                    finally:
+                        self._updating_obsbot = False
+                    self._sync_deck_controls()
+
+                GLib.idle_add(set_cam_on)
+                self._set_status("Despertando OBSBOT Tiny SE antes de abrir OBS Studio...")
+                with self._v4l2_lock:
+                    woke_sent = obsbot_set_power(True)
+                if woke_sent:
+                    wait_obsbot_awake(timeout_s=4.0, settle_s=2.2)
+            if spawn_detached(["obs"]):
+                self._set_status("Abriendo OBS Studio...")
+            else:
+                self._set_status("OBS Studio (obs) no está instalado.")
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1474,12 +3250,21 @@ class StudioControlApp(Gtk.Application):
 
     def __init__(self) -> None:
         super().__init__(application_id="org.local.StudioControl")
+        self._main_window: StudioControlWindow | None = None
 
     def do_activate(self) -> None:
-        win = self.props.active_window
-        if not win:
-            win = StudioControlWindow(self)
-        win.present()
+        if self._main_window is None:
+            self._main_window = StudioControlWindow(self)
+            self._main_window.present()
+        elif self._main_window.is_deck_visible():
+            self._main_window.present_deck()
+        else:
+            self._main_window.present()
+
+    def do_shutdown(self) -> None:
+        if self._main_window is not None:
+            self._main_window.shutdown_resources()
+        Gtk.Application.do_shutdown(self)
 
 
 def main() -> int:

@@ -16,6 +16,8 @@ chmod 755 \
     "${SCRIPT_DIR}/install.sh"
 
 ln -sfn "${SCRIPT_DIR}/neewer_pl81.py" "${LOCAL_LIB}/neewer_pl81.py"
+ln -sfn "${SCRIPT_DIR}/obs_ws_client.py" "${LOCAL_LIB}/obs_ws_client.py"
+ln -sfn "${SCRIPT_DIR}/prompter_window.py" "${LOCAL_LIB}/prompter_window.py"
 ln -sfn "${SCRIPT_DIR}/neewer-pl81" "${LOCAL_BIN}/neewer-pl81"
 ln -sfn "${SCRIPT_DIR}/neewer-pl81-gui" "${LOCAL_BIN}/neewer-pl81-gui"
 ln -sfn "${SCRIPT_DIR}/studio-control" "${LOCAL_BIN}/studio-control"
@@ -31,6 +33,7 @@ Icon=camera-web
 Terminal=false
 Categories=AudioVideo;Utility;
 Keywords=studio;neewer;obsbot;microfono;obs;luz;camara;
+StartupWMClass=org.local.StudioControl
 EOF
 
 cat > "${LOCAL_APPS}/neewer-pl81.desktop" <<EOF
@@ -44,6 +47,7 @@ Icon=brightness-high
 Terminal=false
 Categories=AudioVideo;Utility;
 Keywords=neewer;pl81;luz;foco;led;light;
+StartupWMClass=org.local.NeewerPL81
 EOF
 
 echo "Instalación completada en ${LOCAL_BIN} y ${LOCAL_APPS}."
