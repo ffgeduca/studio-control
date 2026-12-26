@@ -6,28 +6,38 @@ Centro de control unificado en **GTK4** para escritorio Linux (pensado para **Ar
    - App unificada (`studio-control`), app independiente (`neewer-pl81-gui`) y CLI (`neewer-pl81`).
    - Encendido/apagado, brillo (`0–100 %`), temperatura (`2900–7000 K`) y 5 perfiles rápidos (`Fría`, `Luz día`, `Tarde`, `Atardecer`, `Vela`).
 2. **Webcam OBSBOT Tiny SE:**
-   - Encendido y apagado rápido (**modo reposo/privacidad**) mediante UVC Extension Unit directo (`ioctl`), integrado también en **Modo Estudio** y **Fin de sesión** sin bloquear OBS Studio ni el navegador.
-   - **Joystick 2D** y **Zoom** instantáneos por **V4L2 directo (`ioctl`)** en menos de 1 ms, compatibles con OBS Studio / navegador abiertos sin bloquear la cámara ni sufrir retardo.
-   - Botones de centrado rápido y **3 presets de encuadre (`P1`, `P2`, `P3`)**.
-   - Controles de **Seguimiento IA**, **Modo IA**, **Encuadre**, **Velocidad**, **Auto-Zoom**, **FOV**, **HDR**, **Enfoque** y **Exposición facial** sincronizados mediante `obsbot-cli`.
+   - Encendido y apagado rápido (**modo reposo/privacidad**) mediante UVC Extension Unit directo (`ioctl`), integrado en la ventana principal, la botonera, el **modo estudio** y el **fin de sesión** sin bloquear OBS Studio ni el navegador.
+   - **Joystick 2D** y **zoom** instantáneos por **V4L2 directo (`ioctl`)** en menos de 1 ms, compatibles con OBS Studio / navegador abiertos sin bloquear la cámara ni sufrir retardo.
+   - Botón de centrado rápido, conmutador de autoenfoque (`AF`) y **3 presets de encuadre (`P1`, `P2`, `P3`)** con lectura real de actitud por UVC XU y límite seguro de inclinación.
+   - Controles de seguimiento IA, modo IA, encuadre, velocidad, autozoom, FOV, HDR, enfoque y exposición facial sincronizados mediante `obsbot-cli`.
 3. **Micrófono (PipeWire + EasyEffects):**
    - Detección automática de entradas de audio y selección del micrófono predeterminado.
    - Silencio y ganancia del micrófono principal.
    - Control de **EasyEffects** en segundo plano y carga rápida de perfiles de entrada guardados en `~/.local/share/easyeffects/input/`.
-4. **Barra rápida:** **Modo Estudio**, **Fin de sesión** y lanzador de **OBS Studio**.
+4. **Botonera compacta y control de OBS Studio (`Studio Control — Botonera`):**
+   - Cliente **OBS WebSocket v5** (`obs_ws_client.py`) con reconexión automática, autenticación SHA-256/Base64 y filtrado de escenas auxiliares con prefijo `_`.
+   - **Escenas OBS:** ordenación natural por prefijo numérico en una fila de iconos vectoriales dibujados con Cairo (portada, cámara completa, pantalla y cámara PiP, solo pantalla y cierre), con nombre completo en el *tooltip* y barra de estado.
+   - **Salida OBS:** grabación con contador (`REC`), pausa/reanudar, marcador de cortes en archivo `.txt` y cámara virtual (`VCam`).
+   - **Estudio:** silencio de micrófono, reposo físico de la cámara, foco Neewer, conmutador de miniaturas del panel de KDE Plasma (manual y desactivación automática al grabar) y acceso al guion.
+   - **Cámara:** `P1`, `P2`, `P3`, centrado rápido, seguimiento IA y autoenfoque (`AF`).
+5. **Guion y teleprompter (`Studio Control — Guion`):**
+   - Ventana flotante auxiliar (`prompter_window.py`) con **dos modos y textos independientes**: **Escaleta** (resaltado y salto rápido entre encabezados `#` y `##`) y **Prompter** (desplazamiento automático suave, velocidad ajustable y arranque opcional al grabar en OBS).
+   - Transparencia real solo en el fondo (`55 %–100 %`) manteniendo el texto opaco, modo **Editar / Lectura**, barra superior replegable, atajos de teclado (`Espacio`, `↑`/`↓`, `RePág`/`AvPág`, `+`/`-`) y carga de archivos `.md` / `.txt`.
+6. **Barra rápida:** modo estudio, fin de sesión, lanzador de **OBS Studio** y accesos directos a la botonera y al guion.
 
 ---
 
 ## Requisitos en Arch Linux
 
 ```bash
-sudo pacman -S --needed python python-gobject gtk4 pipewire-pulse v4l-utils
+sudo pacman -S --needed python python-gobject python-cairo gtk4 pipewire-pulse v4l-utils
 ```
 
-Opcionales (para las pestañas correspondientes):
+Opcionales (según los módulos que utilices):
 - `obsbot-camera-control` (AUR, aporta `obsbot-cli` para los ajustes IA/HDR/FOV de OBSBOT).
 - `easyeffects` + `lsp-plugins-lv2` (procesado de voz en tiempo real).
-- `obs-studio`.
+- `obs-studio` (con servidor WebSocket v5 activado para la botonera).
+- `qdbus6` (incluido en KDE Plasma 6, para conmutar las miniaturas del panel al grabar).
 
 ---
 
@@ -41,10 +51,18 @@ Opcionales (para las pestañas correspondientes):
    ```
    *(Debe llevar prefijo numérico menor a `73-` para que `TAG+="uaccess"` dé acceso inmediato sin reiniciar).*
 
-2. Enlaza los ejecutables y crea los accesos en el menú de aplicaciones:
+2. Enlaza los ejecutables (`~/.local/bin/`), los módulos auxiliares (`~/.local/lib/`) y crea los accesos en el menú de aplicaciones (con `StartupWMClass` configurado):
    ```bash
    ./install.sh
    ```
+
+---
+
+## Configuración local y OBS WebSocket
+
+Las credenciales y los textos personales se guardan fuera del repositorio en `~/.config/studio-control/` con permisos restrictivos (`600`):
+- `~/.config/studio-control/obs.json`: dirección, puerto y contraseña del servidor WebSocket de OBS Studio.
+- `~/.config/studio-control/prompter.json`: textos independientes de **Escaleta** y **Prompter**, tamaños de fuente, opacidad del fondo y velocidad de desplazamiento.
 
 ---
 
@@ -61,11 +79,11 @@ neewer-pl81 status
 
 ---
 
-## Ocultar la ventana en capturas de pantalla (KDE Plasma / KWin)
+## Reglas recomendadas en KDE Plasma / KWin
 
-En KDE Plasma 6 (Wayland), puedes evitar que **Studio Control** aparezca en capturas o grabaciones de **OBS Studio** o **Teams**:
-- Clic derecho en la barra de título de la ventana → **Más acciones → Excluir de capturas de pantalla**; o
-- Añadir una regla permanente en `~/.config/kwinrulesrc` para `wmclass=org.local.StudioControl` con `excludefromcapture=true` y `excludefromcapturerule=2`.
+En KDE Plasma 6 (Wayland), tanto la ventana principal como `Studio Control — Botonera` y `Studio Control — Guion` comparten la clase `org.local.StudioControl`:
+- **Ocultar las tres ventanas en capturas y grabaciones:** clic derecho en la barra de título (o `Alt + F3`) → **Más acciones → Configurar preferencias especiales de la aplicación...** y añadir **Ocultar de las capturas y grabaciones** en modo **Forzar → Sí**; o añadir una regla permanente en `~/.config/kwinrulesrc` para `wmclass=org.local.StudioControl` con `excludefromcapture=true` y `excludefromcapturerule=2`.
+- **Mantener el guion (y opcionalmente la botonera) siempre encima:** con la ventana concreta enfocada, pulsa `Alt + F3` → **Más acciones → Configurar preferencias especiales de la ventana...**, fija **Posición** y **Tamaño** en **Aplicar inicialmente** y añade **Mantener encima** en **Aplicar inicialmente → Sí** o **Forzar → Sí**.
 
 ---
 
@@ -76,7 +94,7 @@ Este proyecto es una implementación propia en Python/GTK4 que se apoya en el tr
 - **[Rokkit-exe/neewerctl](https://github.com/Rokkit-exe/neewerctl)** (GPL-3.0) y **[verygeeky/neewer-hardware](https://github.com/verygeeky/neewer-hardware)**: por la ingeniería inversa y documentación del protocolo serie USB (`0x3A 0x02 0x03 ...`) y los perfiles predefinidos del foco Neewer PL81 Pro.
 - **[obsbot-camera-control](https://aur.archlinux.org/packages/obsbot-camera-control)** (`obsbot-cli` / `obsbot-gui`) y **[cameractrls](https://github.com/soyersoyer/cameractrls)** (Gergo Koteles): por el control de cámaras OBSBOT y los controles V4L2 en Linux.
 - **PipeWire**, **[EasyEffects](https://github.com/wwmm/easyeffects)** (Wellington Wallace) y **OBS Studio**: por el ecosistema multimedia libre en Linux.
-- **GTK4** y **PyGObject**: por la interfaz gráfica nativa.
+- **GTK4**, **Cairo** y **PyGObject**: por la interfaz gráfica nativa y el renderizado vectorial.
 
 ---
 
