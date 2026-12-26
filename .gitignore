@@ -5,4 +5,10 @@ __pycache__/
 .venv/
 LOCAL_STUDIO.md
 local-obs/
+*.log
+.env
+.env.*
+obs.json
+prompter.json
+ptz_presets.json
 

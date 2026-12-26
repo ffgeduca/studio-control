@@ -1,6 +1,6 @@
 # AGENTS.md — Studio Control (Linux / GTK4)
 
-> **Nota para el agente:** Si existe `LOCAL_STUDIO.md` en la raíz de este directorio (ignorado por Git), léelo antes de trabajar en cambios relacionados con OBS Studio, escenas, fondos o dispositivos locales.
+> **Nota para el agente:** Si existe un archivo opcional `LOCAL_STUDIO.md` en la raíz del repositorio (ignorado por Git), consúltalo antes de hacer cambios que dependan de la configuración local del entorno.
 
 ---
 
@@ -24,7 +24,7 @@
 
 - **Prohibido commitear información personal o privada:** nunca incluir en archivos rastreados por Git rutas con nombres de usuario concretos, correos personales, IPs privadas, tokens de sesión de captura de pantalla/PipeWire en la configuración de OBS, claves, perfiles privados ni assets personales de marca.
 - **Archivos locales ignorados:** `LOCAL_STUDIO.md` y `local-obs/` están excluidos en `.gitignore` para guardar notas del entorno concreto o copias de respaldo locales de OBS sin contaminar el historial de Git.
-- **Créditos upstream:** mantener intacta la atribución a los proyectos libres en los que se apoya (`Rokkit-exe/neewerctl`, `verygeeky/neewer-hardware`, `obsbot-camera-control`, `cameractrls`, `EasyEffects`, `obs-backgroundremoval`, PipeWire, OBS Studio, GTK4/PyGObject).
+- **Créditos upstream:** mantener intacta la atribución a los proyectos libres en los que se apoya (`Rokkit-exe/neewerctl`, `verygeeky/neewer-hardware`, `obsbot-camera-control`, `cameractrls`, `EasyEffects`, PipeWire, OBS Studio, GTK4/PyGObject).
 
 ---
 
@@ -34,7 +34,7 @@
 - Comunicación serie a `115200 8N1` mediante trama de 8 bytes (`0x3A 0x02 0x03 <encendido> <brillo> <temperatura> 0x00 <checksum>`) sin librerías externas.
 - La regla `udev` debe usar un prefijo numérico menor a `73-` (p. ej. `70-neewer-pl81.rules`) para que `TAG+="uaccess"` otorgue acceso inmediato antes de `73-seat-late.rules`.
 
-### Webcam OBSBOT Tiny SE (`3564:feff`) + OBS / Navegador
+### Webcam OBSBOT Tiny SE (`3564:feff`) + OBS / navegador
 - **Encendido / reposo de privacidad (`ioctl` UVC XU directo):** el interruptor **Cámara activa** (y los botones **Modo Estudio** / **Fin de sesión**) envía paquetes del protocolo V3 mediante `UVCIOC_CTRL_QUERY` sobre el mismo nodo V4L2 (`/dev/v4l/by-id/*OBSBOT*video-index0`) sin abrir flujo de vídeo ni depender de `obsbot-cli`.
 - **Control en vivo (`ioctl` V4L2 directo):** el joystick 2D (`pan_speed`/`tilt_speed`), zoom (`0–12`), centrado y el bloqueo/activación de **Autoenfoque** usan llamadas V4L2 directas (`< 1 ms`).
 - **Autoenfoque / enfoque fijado (verificado en hardware):** la OBSBOT Tiny SE expone `V4L2_CID_FOCUS_AUTO` (`0x009a090c`, `focus_automatic_continuous`, bool, default `1`) y `V4L2_CID_FOCUS_ABSOLUTE` (`0x009a090a`, `0–100`) vía V4L2 sin abrir vídeo. Al poner `V4L2_CID_FOCUS_AUTO = 0` se libera `focus_absolute` (pasa de `inactive` a editable) y cambia el byte 14 del estado UVC XU (`1 → 0`), pero `focus_absolute` no refleja la posición real de la lente mientras está en AF (permanece en `0`). Por ello, para fijar el enfoque actual sin mover la lente a `0`, `studio-control` escribe únicamente `V4L2_CID_FOCUS_AUTO = 0` y no sobrescribe `V4L2_CID_FOCUS_ABSOLUTE`. Al ejecutar `obsbot-cli` (que gestiona `focus=-1`), si el usuario mantiene el AF desactivado se vuelve a comprobar y re-aplicar `V4L2_CID_FOCUS_AUTO = 0`.
@@ -45,22 +45,10 @@
   - Al pulsar **Abrir OBS Studio**, si la cámara está en reposo se despierta primero (`UVCIOC_CTRL_QUERY`) y se espera brevemente a que estabilice antes de lanzar `obs`.
   - Si OBS Studio está en ejecución, tanto desactivar **Cámara activa** como **Fin de sesión** piden confirmación explícita (`Gtk.AlertDialog`) para no cortar por accidente el flujo activo (en **Fin de sesión** se permite apagar luz y silenciar micro manteniendo la cámara activa).
   - Si la cámara está en reposo, los cambios de IA/imagen se guardan en `settings.conf` sin invocar `obsbot-cli`.
-- **Antiparpadeo eléctrico:** frecuencia de red `50_hz` persistida mediante `cameractrlsd.service` (mantener en el `.ini` únicamente `power_line_frequency = 50_hz`, evitando persistir controles de zoom continuo, PTZ o formato que interfieran al reconectar).
 
-### Micrófono + PipeWire + EasyEffects + OBS Studio
+### Micrófono, PipeWire y EasyEffects
 - `studio-control` gestiona fuentes PipeWire (`pactl`), ganancia/silencio y perfiles de entrada de EasyEffects (`~/.local/share/easyeffects/input/`).
 - **Regla anti doble procesado:** si OBS Studio ya aplica su propia cadena de filtros en la fuente de micrófono (p. ej. `RNNoise` + `Compresor` + `Limitador`), la entrada en OBS debe apuntar directamente al micrófono hardware (`alsa_input.*`) y **no** a `EasyEffects Source`. EasyEffects se reserva para videollamadas en navegador (Teams/Meet) o como procesado exclusivo cuando OBS no filtra el audio.
-
-### OBS Studio (33+) + Cámara Virtual + Fondo IA sin croma
-- **Codificación y cámara virtual:** grabación recomendada por hardware (`NVENC`, `hybrid_mp4`, `1920×1080 @ 60 fps`, audio `48000 Hz`) y salida por cámara virtual mediante `v4l2loopback` (`exclusive_caps=1 card_label="OBS Virtual Camera"`) para compatibilidad directa con navegadores basados en Chromium.
-- **Plugin `obs-backgroundremoval` (v1.4.1+):**
-  - Instalado habitualmente en `/usr/lib/obs-plugins/obs-backgroundremoval.so` (cargado vía ruta legacy de OBS 33).
-  - En los JSON de escena de OBS, las propiedades `useGPU` (p. ej. `"cpu"`) y `model_select` (p. ej. `"models/rvm_mobilenetv3_fp32.with_runtime_opt.ort"` o `"models/mediapipe.with_runtime_opt.ort"`) son **cadenas de texto**, nunca enteros ni booleanos.
-  - Ajustes recomendados en CPU (`onnxruntime-cpu`): `stop_when_source_is_inactive: true`, `mask_every_x_frames: 2`, `numThreads: 4`, `temporal_smooth_factor: 0.85`, `enable_image_similarity: true`.
-- **Arquitectura de escenas modulares para tutoriales:**
-  - Escena base anidada con la fuente de cámara + filtro `background_removal` + máscara de esquinas redondeadas (`mask_filter` usando `mask_alpha_filter.effect`).
-  - Reutilización de esa escena base en una escena PiP (cámara en esquina inferior derecha + marco PNG 1920×1080), una escena solo pantalla con insignia y una escena de cámara a pantalla completa sobre un fondo de estudio.
-- **Regla de edición segura en OBS:** comprobar siempre `pgrep -x obs` antes de modificar archivos `.json` o `.ini` en `~/.config/obs-studio/`; nunca editar la configuración de OBS mientras esté abierto.
 
 ### Cliente `obs-websocket` v5 y ventana «Studio Control — Botonera»
 - **Configuración externa:** lee `$XDG_CONFIG_HOME/studio-control/obs.json` (respaldo `~/.config/studio-control/obs.json`) con `{"host": "127.0.0.1", "port": 4455, "password": "..."}`. Nunca guardar este archivo ni contraseñas en Git. Si falta o es inválido, la aplicación sigue funcionando y la botonera muestra «OBS WebSocket sin configurar» junto con la ruta esperada.
@@ -70,7 +58,7 @@
   - **Cabecera compacta:** indicador de conexión `●` + botón icono de ajustes.
   - **`ESCENAS OBS`:** 1 sola fila horizontal de hasta 5 botones iguales (o 2 filas equilibradas si hay más de 5) con pictogramas vectoriales minimalistas dibujados mediante `Gtk.DrawingArea` + `cairo` (`18×18` px, usando `get_color()` para adaptarse al tema claro/oscuro y al estado activo resaltado), emparejando portada/inicio, cámara a pantalla completa, pantalla + cámara PiP, solo pantalla, cierre e icono genérico de respaldo; el nombre completo se muestra en el tooltip y en la barra de estado inferior.
   - **`SALIDA OBS`:** fila de 4 controles (`REC`/`MM:SS` con ancho cómodo y cifras tabulares, pausa, corte y botón corto `VCam` para la cámara virtual de OBS).
-  - **`ESTUDIO`:** fila de 5 iconos alineados con las escenas — micrófono (rojo si silenciado), cámara física OBSBOT ON/OFF (conectada al toggle hardware UVC XU existente `obsbot_set_power` / `obsbot_is_awake`, sincronizada con la ventana principal, icono rojo en reposo y confirmación modal si OBS está abierto), luz Neewer (ámbar al encender), miniaturas del panel de KDE Plasma vía `plasma-previews`/`qdbus6` (azul si OFF) y conmutador de **Guion**.
+  - **`ESTUDIO`:** fila de 5 iconos alineados con las escenas — micrófono (rojo si silenciado), cámara física OBSBOT ON/OFF (conectada al toggle hardware UVC XU existente `obsbot_set_power` / `obsbot_is_awake`, sincronizada con la ventana principal, icono rojo en reposo y confirmación modal si OBS está abierto), luz Neewer (ámbar al encender), miniaturas del panel de KDE Plasma mediante `qdbus6` (azul si OFF) y conmutador de **Guion**.
   - **`CÁMARA`:** cuadrícula `2×3` (`P1`–`P3`, centrar, `IA`, `AF`).
   - Al cerrar la botonera desde `×` o la ventana principal, se detienen los temporizadores (incluido el prompter), se destruye la ventana oculta de guion y se cierra limpiamente la conexión WebSocket.
 
@@ -88,5 +76,5 @@
 ## 4. Líneas futuras de mejora para `studio-control`
 
 - Alternar fondos y filtros específicos de escenas en OBS Studio vía `obs-websocket` (las escenas, grabación, cámara virtual y marcadores de corte ya están integrados en `Studio Control — Botonera`).
-- Conmutador rápido de perfil de audio **Grabación OBS** vs **Videollamada (Teams/Chrome)** que coordine EasyEffects automáticamente para evitar doble procesado.
-- Gestor visual de perfiles de fondo, marcos e insignias configurables por el usuario para la escena de cámara.
+- Conmutador rápido de perfil de audio **Grabación OBS** frente a **Videollamada (Teams/Chrome)** que coordine EasyEffects automáticamente para evitar doble procesado.
+- Mejoras de portabilidad entre distribuciones Linux (uso uniforme de variables `XDG_*_HOME`, validación sin *fallback* ciego a `/dev/video0` y detección mejorada del micrófono predeterminado de PipeWire).
