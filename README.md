@@ -137,6 +137,10 @@ Este proyecto es una implementación propia en Python/GTK4 que se apoya en el tr
 
 ---
 
-## Licencia
+## Autoría y licencia
 
-Distribuido bajo la licencia **GNU General Public License v3.0 o posterior (`GPL-3.0-or-later`)**. Consulta el archivo [LICENSE](LICENSE) para más detalles.
+Autoría: **ffgeduca** ([https://ffgeduca.org](https://ffgeduca.org)).
+
+Este proyecto sigue la filosofía del software libre y de Linux y se distribuye bajo la licencia **GNU General Public License v3.0 o posterior (`GPL-3.0-or-later`)**. Cualquier persona puede usar, estudiar, modificar y compartir el software libremente, con la condición de reconocer la autoría (`ffgeduca`) y distribuir cualquier versión modificada bajo la misma licencia **GNU GPLv3 (o posterior)**, garantizando así que el proyecto y sus derivados permanezcan libres.
+
+Consulta el texto íntegro en [`LICENSE`](LICENSE).
